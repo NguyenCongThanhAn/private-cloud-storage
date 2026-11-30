@@ -15,6 +15,23 @@ buildNumber.properties
 .project
 # JDT-specific (Eclipse Java Development Tools)
 .classpath
+
+# --- File rác riêng của NetBeans ---
+nb-configuration.xml
+nbactions.xml
+nbproject/
+
+# --- File rác riêng của Eclipse ---
+.settings/
+.project
+.classpath
+.factorypath
+.metadata/
+
+# --- File cấu hình riêng của IntelliJ IDEA ---
+.idea/
+*.iml
+
 # --- Dữ liệu cục bộ & Token bí mật của Private Cloud ---
 cloud-agent-data/
 cloud-node-data/
@@ -24,7 +41,3 @@ PrivateCloudSync/
 *.sqlite
 agent.properties
 node.properties
-
-# --- File cấu hình riêng của IntelliJ IDEA ---
-.idea/
-*.iml
