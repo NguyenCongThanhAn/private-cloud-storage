@@ -15,3 +15,16 @@ buildNumber.properties
 .project
 # JDT-specific (Eclipse Java Development Tools)
 .classpath
+# --- Dữ liệu cục bộ & Token bí mật của Private Cloud ---
+cloud-agent-data/
+cloud-node-data/
+temp-test-agent/
+PrivateCloudSync/
+*.db
+*.sqlite
+agent.properties
+node.properties
+
+# --- File cấu hình riêng của IntelliJ IDEA ---
+.idea/
+*.iml
