@@ -1,0 +1,347 @@
+package service;
+
+import config.NodeConfig;
+import dto.auth.AuthResponse;
+import dto.auth.LoginRequest;
+import dto.handshake.HandshakeRequest;
+import dto.handshake.HandshakeResponse;
+import dto.node.NodeHeartbeatRequest;
+import dto.sync.ChunkAckPayload;
+import dto.sync.SyncCheckRequest;
+import dto.sync.SyncCheckResponse;
+import exception.NetworkNodeException;
+import exception.StorageException;
+import model.FileMetadata;
+import model.NodeInfo;
+import model.SyncAction;
+import network.tcp.PacketDispatcher;
+import network.upnp.PortForwardingService;
+import protocol.CloudConstants;
+import protocol.DiscoveryPacket;
+import protocol.ErrorCode;
+import protocol.binary.BinaryPacketCodec;
+import protocol.binary.BinarySerializer;
+import protocol.binary.PacketType;
+import repository.NodeRepository;
+import repository.UserRepository;
+import util.NetworkIpUtils;
+
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+public class NodePacketDispatcher implements PacketDispatcher {
+
+    private final NodeConfig config;
+    private final ChunkStorageService chunkStorageService;
+    private final NodeRepository nodeRepository;
+    private final UserRepository userRepository;
+    private final PortForwardingService upnpService;
+
+    public NodePacketDispatcher(
+            NodeConfig config,
+            ChunkStorageService chunkStorageService,
+            NodeRepository nodeRepository,
+            UserRepository userRepository,
+            PortForwardingService upnpService
+    ) {
+        this.config = config;
+        this.chunkStorageService = chunkStorageService;
+        this.nodeRepository = nodeRepository;
+        this.userRepository = userRepository;
+        this.upnpService = upnpService;
+    }
+
+    @Override
+    public BinaryPacketCodec.BinaryFrame dispatch(BinaryPacketCodec.BinaryFrame frame, Socket clientSocket) {
+        String remoteIp = clientSocket.getInetAddress().getHostAddress();
+
+        return switch (frame.type()) {
+            case HANDSHAKE_REQ ->
+                handleHandshake(frame.payload(), remoteIp);
+            case NODE_AUTH_REQ ->
+                handleNodeAuth(frame.payload(), remoteIp);
+            case AGENT_AUTH_REQ ->
+                handleAgentAuth(frame.payload(), remoteIp);
+            case HEARTBEAT ->
+                handleHeartbeat(frame.payload(), remoteIp);
+            case SYNC_CHECK_REQ ->
+                handleSyncCheck(frame.payload());
+            case CHUNK_UPLOAD ->
+                handleChunkUpload(frame.payload());
+            case CHUNK_DOWNLOAD_REQ ->
+                handleChunkDownload(frame.payload());
+            default ->
+                throw new NetworkNodeException("INVALID_REQUEST", "Gói tin không được hỗ trợ tại endpoint này: " + frame.type());
+        };
+    }
+
+    // =========================================================================
+    // 1. BẮT TAY XÁC THỰC (HANDSHAKE_REQ -> HANDSHAKE_RES)
+    // =========================================================================
+    private BinaryPacketCodec.BinaryFrame handleHandshake(byte[] payload, String remoteIp) {
+        HandshakeRequest req = BinarySerializer.decodeHandshakeReq(payload);
+
+        if (!CloudConstants.PROTOCOL_VERSION.equals(req.protocolVersion())) {
+            throw new NetworkNodeException("INVALID_REQUEST", "Sai phiên bản giao thức. Server yêu cầu v" + CloudConstants.PROTOCOL_VERSION);
+        }
+
+        if (req.senderType() == DiscoveryPacket.SenderType.STORAGE_NODE) {
+            if (!config.isMaster()) {
+                throw new NetworkNodeException("ACCESS_DENIED", "Chỉ Master Node mới tiếp nhận đăng ký Slave Node.");
+            }
+            if (!config.getClusterSecret().equals(req.authToken())) {
+                throw new NetworkNodeException("UNAUTHORIZED", "Sai mã bảo mật cụm (cluster.secret).");
+            }
+            if (req.nodeInfo() != null && nodeRepository != null) {
+                NodeInfo updatedNode = new NodeInfo(
+                        req.nodeInfo().nodeId(),
+                        req.nodeInfo().nodeName(),
+                        remoteIp,
+                        req.nodeInfo().publicEndpoint(),
+                        req.nodeInfo().port(),
+                        req.nodeInfo().totalCapacity(),
+                        req.nodeInfo().freeSpace(),
+                        NodeInfo.NodeStatus.ONLINE,
+                        req.nodeInfo().role(),
+                        System.currentTimeMillis()
+                );
+                nodeRepository.upsertNode(updatedNode);
+            }
+        }
+
+        String lanIp = NetworkIpUtils.getLocalLanIp();
+        String pubIp = upnpService != null ? upnpService.getExternalIpAddress() : null;
+        NodeInfo myInfo = config.toCurrentNodeInfo(lanIp, config.resolvePublicTcpEndpoint(pubIp), NodeInfo.NodeStatus.ONLINE);
+
+        HandshakeResponse res = new HandshakeResponse(
+                true,
+                CloudConstants.PROTOCOL_VERSION,
+                myInfo,
+                CloudConstants.DEFAULT_CHUNK_SIZE,
+                false,
+                UUID.randomUUID().toString()
+        );
+
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.HANDSHAKE_RES,
+                BinarySerializer.encodeHandshakeRes(res)
+        );
+    }
+
+    // =========================================================================
+    // 2. XÁC THỰC SLAVE NODE GIA NHẬP CỤM (NODE_AUTH_REQ -> NODE_AUTH_RES)
+    // =========================================================================
+    private BinaryPacketCodec.BinaryFrame handleNodeAuth(byte[] payload, String remoteIp) {
+        if (!config.isMaster() || userRepository == null || nodeRepository == null) {
+            BinarySerializer.NodeAuthResponse reject = new BinarySerializer.NodeAuthResponse(
+                    false, "Node này không phải là Master Node.", null, null
+            );
+            return new BinaryPacketCodec.BinaryFrame(
+                    BinaryPacketCodec.PROTOCOL_VERSION,
+                    BinaryPacketCodec.FLAG_NONE,
+                    PacketType.NODE_AUTH_RES,
+                    BinarySerializer.encodeNodeAuthRes(reject)
+            );
+        }
+
+        BinarySerializer.NodeAuthRequest req = BinarySerializer.decodeNodeAuthReq(payload);
+        boolean isValidAdmin = userRepository.verifyAdminCredentials(req.username(), req.password());
+        if (!isValidAdmin) {
+            System.err.printf("[Security] Từ chối liên kết Slave từ %s (Sai tài khoản hoặc không có quyền ADMIN)%n", remoteIp);
+            BinarySerializer.NodeAuthResponse failRes = new BinarySerializer.NodeAuthResponse(
+                    false, "Sai tên đăng nhập, mật khẩu hoặc tài khoản không có quyền ADMIN.", null, null
+            );
+            return new BinaryPacketCodec.BinaryFrame(
+                    BinaryPacketCodec.PROTOCOL_VERSION,
+                    BinaryPacketCodec.FLAG_NONE,
+                    PacketType.NODE_AUTH_RES,
+                    BinarySerializer.encodeNodeAuthRes(failRes)
+            );
+        }
+
+        if (req.slaveNodeInfo() != null) {
+            NodeInfo slave = new NodeInfo(
+                    req.slaveNodeInfo().nodeId(),
+                    req.slaveNodeInfo().nodeName(),
+                    remoteIp,
+                    req.slaveNodeInfo().publicEndpoint(),
+                    req.slaveNodeInfo().port(),
+                    req.slaveNodeInfo().totalCapacity(),
+                    req.slaveNodeInfo().freeSpace(),
+                    NodeInfo.NodeStatus.ONLINE,
+                    NodeInfo.NodeRole.SLAVE,
+                    System.currentTimeMillis()
+            );
+            nodeRepository.upsertNode(slave);
+            System.out.printf("[Cluster] Đã xác thực và liên kết Slave Node mới: %s (%s)%n", slave.nodeName(), remoteIp);
+        }
+
+        String lanIp = NetworkIpUtils.getLocalLanIp();
+        String pubIp = upnpService != null ? upnpService.getExternalIpAddress() : null;
+        NodeInfo masterInfo = config.toCurrentNodeInfo(lanIp, config.resolvePublicTcpEndpoint(pubIp), NodeInfo.NodeStatus.ONLINE);
+
+        BinarySerializer.NodeAuthResponse successRes = new BinarySerializer.NodeAuthResponse(
+                true,
+                "Liên kết với Master Node thành công!",
+                config.getClusterSecret(),
+                masterInfo
+        );
+
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.NODE_AUTH_RES,
+                BinarySerializer.encodeNodeAuthRes(successRes)
+        );
+    }
+
+    // =========================================================================
+    // 3. XÁC THỰC CLIENT AGENT (AGENT_AUTH_REQ -> AGENT_AUTH_RES)
+    // =========================================================================
+    private BinaryPacketCodec.BinaryFrame handleAgentAuth(byte[] payload, String remoteIp) {
+        if (!config.isMaster() || userRepository == null) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Agent chỉ có thể xác thực với Master Node.");
+        }
+
+        LoginRequest req = BinarySerializer.decodeLoginReq(payload);
+        // Nếu sai thông tin hoặc bị khóa, authenticateAgent sẽ ném CloudException("UNAUTHORIZED", ...)
+        AuthResponse authRes = userRepository.authenticateAgent(req, remoteIp);
+
+        System.out.printf("[Auth] Agent '%s' (Device: %s) đăng nhập thành công từ %s%n",
+                req.username(), req.deviceId(), remoteIp);
+
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.AGENT_AUTH_RES,
+                BinarySerializer.encodeAuthRes(authRes)
+        );
+    }
+
+// =========================================================================
+// 4. NHỊP TIM TỪ SLAVE NODE (HEARTBEAT -> PONG)
+// =========================================================================
+    private BinaryPacketCodec.BinaryFrame handleHeartbeat(byte[] payload, String remoteIp) {
+        if (!config.isMaster() || nodeRepository == null) {
+            return null;
+        }
+        NodeHeartbeatRequest hb = BinarySerializer.decodeHeartbeat(payload);
+        if (hb.nodeInfo() != null) {
+            NodeInfo info = hb.nodeInfo();
+            NodeInfo refreshed = new NodeInfo(
+                    info.nodeId(),
+                    info.nodeName(),
+                    remoteIp,
+                    info.publicEndpoint(),
+                    info.port(),
+                    info.totalCapacity(),
+                    info.freeSpace(),
+                    NodeInfo.NodeStatus.ONLINE,
+                    info.role(),
+                    System.currentTimeMillis()
+            );
+            nodeRepository.upsertNode(refreshed);
+        }
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.PONG,
+                new byte[0]
+        );
+    }
+// =========================================================================
+// 5. ĐIỀU PHỐI ĐỒNG BỘ FILE TỪ AGENT (SYNC_CHECK_REQ -> SYNC_CHECK_RES)
+// =========================================================================
+
+    private BinaryPacketCodec.BinaryFrame handleSyncCheck(byte[] payload) {
+        if (!config.isMaster() || nodeRepository == null) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Yêu cầu SYNC_CHECK phải gửi tới Master Node.");
+        }
+        SyncCheckRequest req = BinarySerializer.decodeSyncCheckReq(payload);
+        FileMetadata meta = req.fileMetadata();
+        String lanIp = NetworkIpUtils.getLocalLanIp();
+        String pubIp = upnpService != null ? upnpService.getExternalIpAddress() : null;
+        nodeRepository.upsertNode(config.toCurrentNodeInfo(lanIp, config.resolvePublicTcpEndpoint(pubIp), NodeInfo.NodeStatus.ONLINE));
+        NodeInfo targetNode = nodeRepository.findBestAvailableNode(meta.fileSize())
+                .orElseThrow(() -> new StorageException("NODE_STORAGE_FULL", "Toàn bộ cụm lưu trữ đã hết dung lượng trống."));
+        String itemId = (meta.itemId() != null && !meta.itemId().isBlank()) ? meta.itemId() : UUID.randomUUID().toString();
+        int nextVersion = (req.action() == SyncAction.CREATE) ? 1 : meta.versionNumber() + 1;
+        List missingChunks = new ArrayList<>();
+        for (int i = 0; i < meta.getTotalChunks(); i++) {
+            missingChunks.add(i);
+        }
+        SyncCheckResponse res = new SyncCheckResponse(
+                SyncAction.UPLOAD_REQUIRED,
+                itemId,
+                nextVersion,
+                targetNode,
+                missingChunks
+        );
+        System.out.printf("[Sync] Điều phối file '%s' (%d bytes) -> Lưu tại Node '%s' (%s:%d)%n",
+                meta.itemName(), meta.fileSize(), targetNode.nodeName(), targetNode.lanIpAddress(), targetNode.port());
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.SYNC_CHECK_RES,
+                BinarySerializer.encodeSyncCheckRes(res)
+        );
+    }
+// =========================================================================
+// 6. NHẬN & GHI MẢNH DỮ LIỆU XUỐNG Ổ ĐĨA (CHUNK_UPLOAD -> CHUNK_ACK)
+// =========================================================================
+
+    private BinaryPacketCodec.BinaryFrame handleChunkUpload(byte[] payload) {
+        BinarySerializer.ChunkPacketPayload chunkPacket = BinarySerializer.decodeChunkUpload(payload);
+        ChunkAckPayload ack;
+        try {
+            chunkStorageService.saveIncomingChunk(chunkPacket);
+            ack = ChunkAckPayload.ok(chunkPacket.itemId(), chunkPacket.metadata().chunkIndex());
+            System.out.printf("[Storage] Đã lưu Chunk #%d của item %s (v%d)%n",
+                    chunkPacket.metadata().chunkIndex(), chunkPacket.itemId(), chunkPacket.versionNumber());
+        } catch (StorageException se) {
+            ErrorCode err = mapStorageError(se.getErrorCode());
+            ack = ChunkAckPayload.fail(chunkPacket.itemId(), chunkPacket.metadata().chunkIndex(), err);
+            System.err.printf("[Storage] Lỗi lưu Chunk #%d: %s%n",
+                    chunkPacket.metadata().chunkIndex(), se.getMessage());
+        }
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.CHUNK_ACK,
+                BinarySerializer.encodeChunkAck(ack)
+        );
+    }
+// =========================================================================
+// 7. ĐỌC MẢNH DỮ LIỆU TRẢ VỀ (CHUNK_DOWNLOAD_REQ -> CHUNK_DOWNLOAD_RES)
+// =========================================================================
+
+    private BinaryPacketCodec.BinaryFrame handleChunkDownload(byte[] payload) {
+// Dùng chung định dạng ChunkPacketPayload của BinarySerializer (chunkData rỗng ở phía Request)
+        BinarySerializer.ChunkPacketPayload req = BinarySerializer.decodeChunkUpload(payload);
+        byte[] chunkData = chunkStorageService.readChunk(req.itemId(), req.versionNumber(), req.metadata());
+        BinarySerializer.ChunkPacketPayload resPayload = new BinarySerializer.ChunkPacketPayload(
+                req.itemId(),
+                req.versionNumber(),
+                req.metadata(),
+                chunkData
+        );
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.CHUNK_DOWNLOAD_RES,
+                BinarySerializer.encodeChunkUpload(resPayload)
+        );
+    }
+
+    private ErrorCode mapStorageError(String code) {
+        try {
+            return ErrorCode.valueOf(code);
+        } catch (Exception e) {
+            return ErrorCode.CHUNK_WRITE_ERROR;
+        }
+    }
+}
