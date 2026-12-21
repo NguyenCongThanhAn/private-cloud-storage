@@ -314,9 +314,29 @@ class EmbeddedWebServerSecurityTest {
             HttpResponse<String> htmlShare = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + port + "/s/" + link.shareToken()))
                     .GET().build(), HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, htmlShare.statusCode());
-            assertTrue(htmlShare.headers().firstValue("Content-Disposition").orElse("").startsWith("attachment;"));
-            assertEquals("nosniff", htmlShare.headers().firstValue("X-Content-Type-Options").orElse(""));
+            assertEquals(415, htmlShare.statusCode());
+            assertEquals("PREVIEW_UNSUPPORTED",
+                    mapper.readTree(htmlShare.body()).path("errorCode").asText());
+
+            byte[] presentationBytes = "presentation bytes".getBytes(StandardCharsets.UTF_8);
+            HttpResponse<String> presentationUpload = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port
+                            + "/api/v1/files/upload?parentId=" + folderId + "&name=slides.pptx"))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .header("Content-Type", "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+                    .PUT(HttpRequest.BodyPublishers.ofByteArray(presentationBytes))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(201, presentationUpload.statusCode(), presentationUpload.body());
+            String presentationId = mapper.readTree(presentationUpload.body()).path("data").path("itemId").asText();
+            var presentationLink = shares.createShareLink(
+                    ownerId, presentationId, null, SharePermission.VIEW_ONLY, null);
+            HttpResponse<String> presentationPreview = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port
+                            + "/api/v1/public-shares/" + presentationLink.shareToken() + "/content"))
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(415, presentationPreview.statusCode());
+            assertEquals("PREVIEW_UNSUPPORTED",
+                    mapper.readTree(presentationPreview.body()).path("errorCode").asText());
 
             HttpResponse<String> fifthWrongPassword = null;
             for (int attempt = 0; attempt < 5; attempt++) {

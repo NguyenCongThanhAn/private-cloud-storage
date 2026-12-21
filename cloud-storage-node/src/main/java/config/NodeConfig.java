@@ -30,6 +30,7 @@ public final class NodeConfig {
     private Path storageDir;
     private long maxCapacityBytes;
     private boolean enableUpnp;
+    private boolean masterFileStorageEnabled;
     private String masterHost;
     private int masterTcpPort;
     private String clusterSecret;
@@ -59,6 +60,7 @@ public final class NodeConfig {
         this.maxCapacityBytes = maxCapGb * 1024L * 1024L * 1024L;
 
         this.enableUpnp = Boolean.parseBoolean(props.getProperty("network.upnp.enabled", "false"));
+        this.masterFileStorageEnabled = Boolean.parseBoolean(props.getProperty("master.storage.enabled", "true"));
         this.masterHost = props.getProperty("cluster.master.host", "");
         this.masterTcpPort = Integer.parseInt(props.getProperty("cluster.master.port", "9000"));
         this.clusterSecret = props.getProperty("cluster.secret", "default-private-cloud-secret");
@@ -97,6 +99,7 @@ public final class NodeConfig {
                 props.setProperty("node.storage.dir", baseDir.resolve("storage").toString());
                 props.setProperty("node.storage.max_gb", "50");
                 props.setProperty("network.upnp.enabled", "false");
+                props.setProperty("master.storage.enabled", "true");
                 props.setProperty("cluster.master.host", "");
                 props.setProperty("cluster.master.port", "9000");
                 props.setProperty("cluster.secret", "secret-" + UUID.randomUUID().toString().substring(0, 8));
@@ -140,6 +143,11 @@ public final class NodeConfig {
         persistToDisk("Updated Tunnel Endpoint Configuration");
     }
 
+    public synchronized void saveMasterFileStorageEnabled(boolean enabled) {
+        this.masterFileStorageEnabled = enabled;
+        persistToDisk("Updated Master Storage Configuration");
+    }
+
     public synchronized void saveGeneralSettings(
             String newNodeName,
             Path newStorageDir,
@@ -177,6 +185,7 @@ public final class NodeConfig {
             props.setProperty("node.storage.dir", storageDir.toString());
             props.setProperty("node.storage.max_gb", String.valueOf(maxCapacityBytes / (1024L * 1024L * 1024L)));
             props.setProperty("network.upnp.enabled", String.valueOf(enableUpnp));
+            props.setProperty("master.storage.enabled", String.valueOf(masterFileStorageEnabled));
             props.setProperty("cluster.master.host", masterHost);
             props.setProperty("cluster.master.port", String.valueOf(masterTcpPort));
             props.setProperty("cluster.secret", clusterSecret);
@@ -255,6 +264,7 @@ public final class NodeConfig {
     public Path getStorageDir() { return storageDir; }
     public long getMaxCapacityBytes() { return maxCapacityBytes; }
     public boolean isEnableUpnp() { return enableUpnp; }
+    public boolean isMasterFileStorageEnabled() { return masterFileStorageEnabled; }
     public String getMasterHost() { return masterHost; }
     public int getMasterTcpPort() { return masterTcpPort; }
     public String getClusterSecret() { return clusterSecret; }

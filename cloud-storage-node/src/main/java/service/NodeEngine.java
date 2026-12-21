@@ -25,13 +25,14 @@ public class NodeEngine {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean transitioning = new AtomicBoolean(false);
-    private boolean masterFileStorageEnabled = true;
+    private boolean masterFileStorageEnabled;
 
     private Consumer<String> logListener;
     private Consumer<Boolean> stateChangeListener;
 
     public NodeEngine(NodeConfig config) {
         this.config = config;
+        this.masterFileStorageEnabled = config.isMasterFileStorageEnabled();
     }
 
     public void setLogListener(Consumer<String> logListener) {
@@ -44,6 +45,7 @@ public class NodeEngine {
 
     public void setMasterFileStorageEnabled(boolean enabled) {
         this.masterFileStorageEnabled = enabled;
+        config.saveMasterFileStorageEnabled(enabled);
     }
 
     private void emitLog(String message) {

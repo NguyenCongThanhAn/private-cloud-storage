@@ -167,7 +167,8 @@ public class NodeSetupDialog extends JDialog {
         masterBox.setBorder(new EmptyBorder(6, 8, 6, 8));
         masterRadio = new JRadioButton("<html><b>MASTER NODE</b><br><font color='#555555'>Chạy SQLite DB, Web Server & Điều phối cụm</font></html>", config.isMaster());
         masterRadio.setOpaque(false);
-        masterAllowStorageCheck = new JCheckBox("Cho phép Master lưu trữ Chunk File", true);
+        masterAllowStorageCheck = new JCheckBox(
+                "Cho phép Master lưu trữ Chunk File", config.isMasterFileStorageEnabled());
         masterAllowStorageCheck.setOpaque(false);
         masterAllowStorageCheck.setFont(new Font("Segoe UI", Font.PLAIN, 11));
         masterBox.add(masterRadio, BorderLayout.CENTER);

@@ -148,6 +148,12 @@ public class EmbeddedWebServer implements AutoCloseable {
                 };
                 ctx.status(status).json(ApiResponse.error(errorCode, e.getMessage()));
             });
+            javalinConfig.routes.exception(Exception.class, (e, ctx) -> {
+                System.err.printf("[Web Server] Unhandled error while handling %s %s%n",
+                        ctx.method(), ctx.path());
+                e.printStackTrace(System.err);
+                ctx.status(500).json(ApiResponse.error(ErrorCode.INTERNAL_ERROR));
+            });
         });
 
         this.app.start(config.getWebPort());
@@ -555,6 +561,10 @@ public class EmbeddedWebServer implements AutoCloseable {
             boolean preview = link.permission() == SharePermission.VIEW_ONLY
                     && MimeTypeUtils.isPreviewable(mimeType)
                     && !isActiveContentType(mimeType);
+            if (link.permission() == SharePermission.VIEW_ONLY && !preview) {
+                ctx.status(415).json(ApiResponse.error(ErrorCode.PREVIEW_UNSUPPORTED));
+                return;
+            }
             String disposition = preview ? "inline" : "attachment";
             String encodedName = URLEncoder.encode(meta.itemName(), StandardCharsets.UTF_8).replace("+", "%20");
             ctx.header("Content-Type", mimeType);

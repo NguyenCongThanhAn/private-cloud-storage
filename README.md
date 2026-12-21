@@ -58,6 +58,27 @@ The Master applies persisted IP block rules to incoming TCP connections. With no
 
 Protect these management requests with the administrator's bearer token and TLS.
 
+#### Windows Defender Firewall (LAN demo)
+
+Run PowerShell **as Administrator** on each Windows node. These operating-system rules are separate from the application's IP block list above. The examples restrict inbound access to the local subnet; replace ports if `node.properties` uses custom ports.
+
+On the **Master**, allow the Web UI/API (TCP 8080), cluster connections (TCP 9000), and LAN discovery (UDP 8888):
+
+```powershell
+New-NetFirewallRule -DisplayName "Private Cloud Master Web (TCP 8080)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8080 -RemoteAddress LocalSubnet -Profile Any
+New-NetFirewallRule -DisplayName "Private Cloud Master Cluster (TCP 9000)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9000 -RemoteAddress LocalSubnet -Profile Any
+New-NetFirewallRule -DisplayName "Private Cloud Master Discovery (UDP 8888)" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 8888 -RemoteAddress LocalSubnet -Profile Any
+```
+
+On each **Slave**, allow cluster connections and LAN discovery:
+
+```powershell
+New-NetFirewallRule -DisplayName "Private Cloud Slave Cluster (TCP 9000)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9000 -RemoteAddress LocalSubnet -Profile Any
+New-NetFirewallRule -DisplayName "Private Cloud Slave Discovery (UDP 8888)" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 8888 -RemoteAddress LocalSubnet -Profile Any
+```
+
+The desktop Sync Agent connects outward to the Master and normally does not need inbound firewall rules. UDP discovery may still be blocked by hotspot/client-isolation settings even when these rules exist; enter the Master IP and TCP port manually in the Slave setup if discovery does not find it. Do not expose these ports to the Internet for a LAN demo.
+
 TCP uploads require a short-lived authorization grant from the Master. The grant is bound to the Agent's access token, file, version, and selected storage node; all cluster nodes must share the same `cluster.secret`. Upgrade the Master, Slaves, and sync Agent together because the binary upload protocol now carries this grant.
 
 ### Browser file management

@@ -14,6 +14,7 @@ public enum ErrorCode {
 
     // Lỗi Lưu trữ & File (StorageException)
     FILE_NOT_FOUND("Không tìm thấy tệp tin hoặc thư mục"),
+    PREVIEW_UNSUPPORTED("Liên kết chỉ xem không hỗ trợ xem trước loại tệp này."),
     INVALID_PATH("Đường dẫn tệp tin không hợp lệ"),
     PATH_TRAVERSAL("Phát hiện truy cập đường dẫn trái phép"),
     FILE_READ_ERROR("Lỗi khi đọc tệp tin từ ổ đĩa"),
