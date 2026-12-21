@@ -123,6 +123,17 @@ public class DatabaseManager implements AutoCloseable {
                 );
                 """,
                 """
+                CREATE TABLE IF NOT EXISTS share_password_attempts (
+                    share_token TEXT NOT NULL,
+                    remote_ip TEXT NOT NULL,
+                    window_started_at INTEGER NOT NULL,
+                    failed_attempts INTEGER NOT NULL,
+                    locked_until INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (share_token, remote_ip),
+                    FOREIGN KEY (share_token) REFERENCES share_links(share_token) ON DELETE CASCADE
+                );
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS audit_logs (
                     log_id TEXT PRIMARY KEY,
                     user_id TEXT,
@@ -141,6 +152,15 @@ public class DatabaseManager implements AutoCloseable {
                     rule_type TEXT NOT NULL,
                     reason TEXT,
                     created_at INTEGER NOT NULL
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS storage_reservations (
+                    reservation_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_items_owner_path ON cloud_items(owner_id, relative_path);",

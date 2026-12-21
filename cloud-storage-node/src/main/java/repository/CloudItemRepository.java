@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import exception.NetworkNodeException;
 
 public class CloudItemRepository {
 
@@ -126,6 +127,305 @@ public class CloudItemRepository {
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi xác minh chủ sở hữu tệp", e);
         }
+    }
+
+    public Optional<FileMetadata> findItemByOwner(String ownerId, String itemId) {
+        String sql = """
+                SELECT c.*, v.file_size, v.file_hash
+                FROM cloud_items c
+                LEFT JOIN file_versions v ON c.id = v.item_id AND c.current_version = v.version_number
+                WHERE c.id = ? AND c.owner_id = ? AND c.is_deleted = 0
+                """;
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, itemId);
+            ps.setString(2, ownerId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return Optional.empty();
+                return Optional.of(new FileMetadata(
+                        rs.getString("id"),
+                        rs.getString("parent_id"),
+                        rs.getString("relative_path"),
+                        rs.getString("item_name"),
+                        rs.getString("mime_type"),
+                        rs.getInt("is_directory") == 1,
+                        rs.getInt("current_version"),
+                        rs.getLong("file_size"),
+                        rs.getString("file_hash"),
+                        rs.getLong("last_update"),
+                        false,
+                        Collections.emptyList()
+                ));
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi truy vấn thông tin tệp tin", e);
+        }
+    }
+
+    public boolean ownsDirectory(String ownerId, String itemId) {
+        if (itemId == null || itemId.isBlank()) return true;
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT 1 FROM cloud_items WHERE id = ? AND owner_id = ? AND is_directory = 1 AND is_deleted = 0")) {
+            ps.setString(1, itemId);
+            ps.setString(2, ownerId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi xác minh thư mục cha", e);
+        }
+    }
+
+    public FileMetadata createDirectory(String ownerId, String parentId, String name) {
+        try (Connection conn = dbManager.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                String parentPath = "/";
+                if (parentId != null && !parentId.isBlank()) {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "SELECT relative_path FROM cloud_items WHERE id = ? AND owner_id = ? AND is_directory = 1 AND is_deleted = 0")) {
+                        ps.setString(1, parentId);
+                        ps.setString(2, ownerId);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (!rs.next()) throw new NetworkNodeException("FILE_NOT_FOUND", "Không tìm thấy thư mục cha.");
+                            parentPath = rs.getString("relative_path");
+                        }
+                    }
+                }
+                ensureSiblingNameAvailable(conn, ownerId, parentId, name, null);
+                String path = ("/".equals(parentPath) ? "" : parentPath) + "/" + name;
+                String itemId = UUID.randomUUID().toString();
+                long now = System.currentTimeMillis();
+                try (PreparedStatement ps = conn.prepareStatement("""
+                        INSERT INTO cloud_items
+                        (id, owner_id, parent_id, relative_path, item_name, mime_type, is_directory, current_version, is_deleted, last_update)
+                        VALUES (?, ?, ?, ?, ?, 'inode/directory', 1, 1, 0, ?)
+                        """)) {
+                    ps.setString(1, itemId);
+                    ps.setString(2, ownerId);
+                    ps.setString(3, blankToNull(parentId));
+                    ps.setString(4, path);
+                    ps.setString(5, name);
+                    ps.setLong(6, now);
+                    ps.executeUpdate();
+                }
+                conn.commit();
+                return FileMetadata.forDirectory(itemId, blankToNull(parentId), path, name, now);
+            } catch (RuntimeException | SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi tạo thư mục", e);
+        }
+    }
+
+    public void renameItem(String ownerId, String itemId, String newName) {
+        try (Connection conn = dbManager.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                String oldPath;
+                String parentId;
+                boolean directory;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT relative_path, parent_id, is_directory FROM cloud_items WHERE id = ? AND owner_id = ? AND is_deleted = 0")) {
+                    ps.setString(1, itemId);
+                    ps.setString(2, ownerId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) throw new NetworkNodeException("FILE_NOT_FOUND", "Không tìm thấy tệp tin.");
+                        oldPath = rs.getString("relative_path");
+                        parentId = rs.getString("parent_id");
+                        directory = rs.getInt("is_directory") == 1;
+                    }
+                }
+                ensureSiblingNameAvailable(conn, ownerId, parentId, newName, itemId);
+                String parentPath = "/";
+                if (parentId != null) {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "SELECT relative_path FROM cloud_items WHERE id = ? AND owner_id = ? AND is_deleted = 0")) {
+                        ps.setString(1, parentId);
+                        ps.setString(2, ownerId);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) parentPath = rs.getString("relative_path");
+                        }
+                    }
+                }
+                String newPath = ("/".equals(parentPath) ? "" : parentPath) + "/" + newName;
+                long now = System.currentTimeMillis();
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE cloud_items SET item_name = ?, relative_path = ?, last_update = ? WHERE id = ? AND owner_id = ?")) {
+                    ps.setString(1, newName);
+                    ps.setString(2, newPath);
+                    ps.setLong(3, now);
+                    ps.setString(4, itemId);
+                    ps.setString(5, ownerId);
+                    ps.executeUpdate();
+                }
+                if (directory) {
+                    try (PreparedStatement ps = conn.prepareStatement("""
+                            UPDATE cloud_items SET relative_path = ? || substr(relative_path, ?), last_update = ?
+                            WHERE owner_id = ? AND is_deleted = 0 AND substr(relative_path, 1, ?) = ?
+                            """)) {
+                        String oldPrefix = oldPath + "/";
+                        ps.setString(1, newPath);
+                        ps.setInt(2, oldPath.length() + 1);
+                        ps.setLong(3, now);
+                        ps.setString(4, ownerId);
+                        ps.setInt(5, oldPrefix.length());
+                        ps.setString(6, oldPrefix);
+                        ps.executeUpdate();
+                    }
+                }
+                conn.commit();
+            } catch (RuntimeException | SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi đổi tên tệp tin", e);
+        }
+    }
+
+    public void softDeleteItem(String ownerId, String itemId) {
+        String treeQuery = """
+                WITH RECURSIVE item_tree(id) AS (
+                    SELECT id FROM cloud_items WHERE id = ? AND owner_id = ? AND is_deleted = 0
+                    UNION ALL
+                    SELECT child.id FROM cloud_items child
+                    JOIN item_tree parent ON child.parent_id = parent.id
+                    WHERE child.owner_id = ? AND child.is_deleted = 0
+                )
+                """;
+        try (Connection conn = dbManager.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                int updated;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        treeQuery + "UPDATE cloud_items SET is_deleted = 1, last_update = ? WHERE id IN (SELECT id FROM item_tree)")) {
+                    ps.setString(1, itemId);
+                    ps.setString(2, ownerId);
+                    ps.setString(3, ownerId);
+                    ps.setLong(4, System.currentTimeMillis());
+                    updated = ps.executeUpdate();
+                }
+                if (updated == 0) throw new NetworkNodeException("FILE_NOT_FOUND", "Không tìm thấy tệp tin.");
+                try (PreparedStatement ps = conn.prepareStatement("""
+                        UPDATE users SET used_storage = (
+                            SELECT COALESCE(SUM(v.file_size), 0)
+                            FROM cloud_items c
+                            JOIN file_versions v ON c.id = v.item_id AND c.current_version = v.version_number
+                            WHERE c.owner_id = ? AND c.is_deleted = 0
+                        ) WHERE id = ?
+                        """)) {
+                    ps.setString(1, ownerId);
+                    ps.setString(2, ownerId);
+                    ps.executeUpdate();
+                }
+                conn.commit();
+            } catch (RuntimeException | SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi xóa mềm tệp tin", e);
+        }
+    }
+
+    public boolean siblingNameExists(String ownerId, String parentId, String name) {
+        try (Connection conn = dbManager.getConnection()) {
+            return siblingNameExists(conn, ownerId, parentId, name, null);
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi kiểm tra tên tệp tin", e);
+        }
+    }
+
+    public String reserveStorage(String ownerId, long bytes) {
+        if (bytes < 0) {
+            throw new NetworkNodeException("INVALID_REQUEST", "Kích thước tệp không hợp lệ.");
+        }
+        String reservationId = UUID.randomUUID().toString();
+        long now = System.currentTimeMillis();
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                     INSERT INTO storage_reservations (reservation_id, user_id, bytes, expires_at)
+                     SELECT ?, u.id, ?, ?
+                     FROM users u
+                     WHERE u.id = ?
+                       AND u.used_storage
+                           + COALESCE((SELECT SUM(r.bytes) FROM storage_reservations r
+                                       WHERE r.user_id = u.id AND r.expires_at > ?), 0)
+                           + ? <= u.storage_quota
+                     """)) {
+            ps.setString(1, reservationId);
+            ps.setLong(2, bytes);
+            ps.setLong(3, now + 24 * 60 * 60 * 1000L);
+            ps.setString(4, ownerId);
+            ps.setLong(5, now);
+            ps.setLong(6, bytes);
+            if (ps.executeUpdate() == 0) {
+                throw new NetworkNodeException("QUOTA_EXCEEDED", "Tệp vượt quá dung lượng còn lại của tài khoản.");
+            }
+            return reservationId;
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi giữ trước dung lượng tải lên", e);
+        }
+    }
+
+    public void releaseStorageReservation(String reservationId) {
+        if (reservationId == null) return;
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "DELETE FROM storage_reservations WHERE reservation_id = ?")) {
+            ps.setString(1, reservationId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi giải phóng dung lượng tải lên đã giữ trước", e);
+        }
+    }
+
+    private void ensureSiblingNameAvailable(
+            Connection conn,
+            String ownerId,
+            String parentId,
+            String name,
+            String exceptItemId
+    ) throws SQLException {
+        if (siblingNameExists(conn, ownerId, parentId, name, exceptItemId)) {
+            throw new NetworkNodeException("INVALID_REQUEST", "Đã tồn tại mục cùng tên trong thư mục.");
+        }
+    }
+
+    private boolean siblingNameExists(
+            Connection conn,
+            String ownerId,
+            String parentId,
+            String name,
+            String exceptItemId
+    ) throws SQLException {
+        String sql = (parentId == null || parentId.isBlank())
+                ? "SELECT 1 FROM cloud_items WHERE owner_id = ? AND parent_id IS NULL AND item_name = ? AND is_deleted = 0 AND (? IS NULL OR id <> ?) LIMIT 1"
+                : "SELECT 1 FROM cloud_items WHERE owner_id = ? AND parent_id = ? AND item_name = ? AND is_deleted = 0 AND (? IS NULL OR id <> ?) LIMIT 1";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, ownerId);
+            int nameIndex;
+            if (parentId == null || parentId.isBlank()) {
+                nameIndex = 2;
+            } else {
+                ps.setString(2, parentId);
+                nameIndex = 3;
+            }
+            ps.setString(nameIndex, name);
+            ps.setString(nameIndex + 1, exceptItemId);
+            ps.setString(nameIndex + 2, exceptItemId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value;
     }
 
     public void recordSyncedFileVersion(String ownerId, FileMetadata meta, String targetNodeId, String deviceId) {

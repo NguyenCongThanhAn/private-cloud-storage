@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tệp được chia sẻ - Private Cloud</title>
+  <link rel="stylesheet" href="/share.css">
+  <script src="/share.js" defer></script>
+</head>
+<body>
+  <main class="share-card">
+    <h1>Tệp được chia sẻ</h1>
+    <p id="status" role="status">Liên kết đang được kiểm tra.</p>
+    <form id="unlock-form" class="hidden">
+      <label for="password">Mật khẩu chia sẻ</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <button type="submit">Mở tệp</button>
+    </form>
+    <button id="open-file" class="hidden" type="button">Mở / tải tệp</button>
+    <iframe id="preview" class="hidden" title="Xem trước tệp được chia sẻ"></iframe>
+  </main>
+</body>
+</html>

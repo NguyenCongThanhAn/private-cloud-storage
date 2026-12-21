@@ -1,7 +1,6 @@
 package web;
 
 import config.NodeConfig;
-import crypto.HashUtils;
 import dto.ApiResponse;
 import dto.auth.AuthResponse;
 import dto.auth.LoginRequest;
@@ -21,16 +20,17 @@ import repository.FirewallRepository;
 import repository.ShareLinkRepository;
 import repository.UserRepository;
 import service.ChunkStorageService;
+import service.WebFileService;
 import util.MimeTypeUtils;
 import util.NetworkIpUtils;
 
+import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.io.RandomAccessFile;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.time.Duration;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import org.eclipse.jetty.http.HttpVersion;
 import org.eclipse.jetty.server.HttpConnectionFactory;
 import org.eclipse.jetty.server.SecureRequestCustomizer;
@@ -40,6 +40,10 @@ import org.eclipse.jetty.util.ssl.SslContextFactory;
 
 public class EmbeddedWebServer implements AutoCloseable {
 
+    private static final long DEFAULT_SHARE_LIFETIME_MS = Duration.ofDays(7).toMillis();
+    private static final long MAX_SHARE_LIFETIME_MS = Duration.ofDays(365).toMillis();
+    private static final long PASSWORD_LOCK_MS = Duration.ofMinutes(15).toMillis();
+
     private final NodeConfig config;
     private final CloudItemRepository itemRepository;
     private final ShareLinkRepository shareLinkRepository;
@@ -47,6 +51,7 @@ public class EmbeddedWebServer implements AutoCloseable {
     private final PortForwardingService upnpService;
     private UserRepository userRepository;
     private FirewallRepository firewallRepository;
+    private WebFileService webFileService;
     private Javalin app;
 
     public EmbeddedWebServer(
@@ -69,6 +74,10 @@ public class EmbeddedWebServer implements AutoCloseable {
 
     public void setFirewallRepository(FirewallRepository firewallRepository) {
         this.firewallRepository = firewallRepository;
+    }
+
+    public void setWebFileService(WebFileService webFileService) {
+        this.webFileService = webFileService;
     }
 
     public void start() {
@@ -98,12 +107,26 @@ public class EmbeddedWebServer implements AutoCloseable {
                 });
             }
 
-            javalinConfig.routes.get("/", ctx -> ctx.result("Private Cloud Master Node is Online!"));
+            javalinConfig.routes.get("/", ctx -> serveResource(ctx, "/public/index.html", "text/html; charset=utf-8"));
+            javalinConfig.routes.get("/app.css", ctx -> serveResource(ctx, "/public/app.css", "text/css; charset=utf-8"));
+            javalinConfig.routes.get("/app.js", ctx -> serveResource(ctx, "/public/app.js", "text/javascript; charset=utf-8"));
+            javalinConfig.routes.get("/share.js", ctx -> serveResource(ctx, "/public/share.js", "text/javascript; charset=utf-8"));
+            javalinConfig.routes.get("/share.css", ctx -> serveResource(ctx, "/public/share.css", "text/css; charset=utf-8"));
+            javalinConfig.routes.get("/share/{token}", this::serveSharePage);
             javalinConfig.routes.post("/api/v1/auth/login", this::handleLogin);
             javalinConfig.routes.post("/api/v1/auth/2fa/setup", this::handleTwoFactorSetup);
             javalinConfig.routes.post("/api/v1/auth/2fa/confirm", this::handleTwoFactorConfirm);
             javalinConfig.routes.post("/api/v1/auth/2fa/disable", this::handleTwoFactorDisable);
             javalinConfig.routes.post("/api/v1/shares", this::handleCreateShareLink);
+            javalinConfig.routes.get("/api/v1/shares", this::handleListShareLinks);
+            javalinConfig.routes.delete("/api/v1/shares/{linkId}", this::handleRevokeShareLink);
+            javalinConfig.routes.get("/api/v1/public-shares/{token}/content", this::handleAccessShareContent);
+            javalinConfig.routes.get("/api/v1/files", this::handleListFiles);
+            javalinConfig.routes.post("/api/v1/files/folders", this::handleCreateFolder);
+            javalinConfig.routes.put("/api/v1/files/upload", this::handleUploadFile);
+            javalinConfig.routes.get("/api/v1/files/{itemId}/download", this::handleDownloadFile);
+            javalinConfig.routes.put("/api/v1/files/{itemId}", this::handleRenameFile);
+            javalinConfig.routes.delete("/api/v1/files/{itemId}", this::handleDeleteFile);
             javalinConfig.routes.get("/api/v1/admin/firewall", this::handleListFirewallRules);
             javalinConfig.routes.post("/api/v1/admin/firewall", this::handleBlockIp);
             javalinConfig.routes.delete("/api/v1/admin/firewall", this::handleUnblockIp);
@@ -118,6 +141,9 @@ public class EmbeddedWebServer implements AutoCloseable {
                 int status = switch (errorCode) {
                     case UNAUTHORIZED, INVALID_2FA_CODE -> 401;
                     case ACCESS_DENIED -> 403;
+                    case FILE_NOT_FOUND -> 404;
+                    case QUOTA_EXCEEDED -> 413;
+                    case NODE_OFFLINE, NODE_STORAGE_FULL -> 503;
                     default -> 400;
                 };
                 ctx.status(status).json(ApiResponse.error(errorCode, e.getMessage()));
@@ -126,6 +152,145 @@ public class EmbeddedWebServer implements AutoCloseable {
 
         this.app.start(config.getWebPort());
         System.out.println("[Web Server] Đang chạy tại cổng " + (config.isTlsEnabled() ? "HTTPS " : "HTTP ") + config.getWebPort());
+    }
+
+    private void handleListFiles(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        String parentId = blankToNull(ctx.queryParam("parentId"));
+        if (!itemRepository.ownsDirectory(user.userId(), parentId)) {
+            ctx.status(404).json(ApiResponse.error(ErrorCode.FILE_NOT_FOUND));
+            return;
+        }
+        ctx.json(ApiResponse.ok(itemRepository.findItemsByOwner(user.userId(), parentId)));
+    }
+
+    private void handleCreateFolder(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        CreateFolderRequest req = ctx.bodyAsClass(CreateFolderRequest.class);
+        String name = validateItemName(req.name());
+        if (name == null) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Tên thư mục không hợp lệ."));
+            return;
+        }
+        String parentId = blankToNull(req.parentId());
+        if (!itemRepository.ownsDirectory(user.userId(), parentId)) {
+            ctx.status(404).json(ApiResponse.error(ErrorCode.FILE_NOT_FOUND));
+            return;
+        }
+        ctx.status(201).json(ApiResponse.ok(itemRepository.createDirectory(user.userId(), parentId, name)));
+    }
+
+    private void handleUploadFile(Context ctx) throws IOException {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        String name = validateItemName(ctx.queryParam("name"));
+        if (name == null) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Thiếu hoặc sai tên tệp tin."));
+            return;
+        }
+        FileMetadata uploaded = webFileService.upload(
+                user.userId(),
+                ctx.header("Authorization").substring(7).trim(),
+                user,
+                blankToNull(ctx.queryParam("parentId")),
+                name,
+                ctx.req().getInputStream());
+        ctx.status(201).json(ApiResponse.ok(uploaded));
+    }
+
+    private void handleDownloadFile(Context ctx) throws IOException {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        String itemId = ctx.pathParam("itemId");
+        FileMetadata metadata = webFileService.findOwnedFile(user.userId(), itemId);
+        String encodedName = URLEncoder.encode(metadata.itemName(), StandardCharsets.UTF_8).replace("+", "%20");
+        ctx.header("Content-Type", metadata.mimeType());
+        ctx.header("Content-Disposition", "attachment; filename*=UTF-8''" + encodedName);
+        ctx.header("Content-Length", String.valueOf(metadata.fileSize()));
+        webFileService.download(
+                user.userId(),
+                ctx.header("Authorization").substring(7).trim(),
+                itemId,
+                ctx.outputStream());
+    }
+
+    private void handleRenameFile(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        RenameItemRequest req = ctx.bodyAsClass(RenameItemRequest.class);
+        String name = validateItemName(req.name());
+        if (name == null) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Tên mới không hợp lệ."));
+            return;
+        }
+        itemRepository.renameItem(user.userId(), ctx.pathParam("itemId"), name);
+        ctx.json(ApiResponse.ok("Đã đổi tên."));
+    }
+
+    private void handleDeleteFile(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        itemRepository.softDeleteItem(user.userId(), ctx.pathParam("itemId"));
+        ctx.json(ApiResponse.ok("Đã chuyển vào thùng rác."));
+    }
+
+    private boolean requireFileService(Context ctx) {
+        if (webFileService == null) {
+            ctx.status(503).json(ApiResponse.error(ErrorCode.INTERNAL_ERROR, "Dịch vụ quản lý tệp chưa sẵn sàng."));
+            return false;
+        }
+        return true;
+    }
+
+    private String validateItemName(String rawName) {
+        if (rawName == null) return null;
+        String name = rawName.trim();
+        if (name.isEmpty() || name.length() > 255 || name.equals(".") || name.equals("..")
+                || name.contains("/") || name.contains("\\")
+                || name.chars().anyMatch(Character::isISOControl)) {
+            return null;
+        }
+        return name;
+    }
+
+    private boolean isActiveContentType(String mimeType) {
+        return "text/html".equalsIgnoreCase(mimeType)
+                || "application/xhtml+xml".equalsIgnoreCase(mimeType)
+                || "image/svg+xml".equalsIgnoreCase(mimeType)
+                || "text/javascript".equalsIgnoreCase(mimeType)
+                || "application/javascript".equalsIgnoreCase(mimeType)
+                || "application/xml".equalsIgnoreCase(mimeType)
+                || "text/xml".equalsIgnoreCase(mimeType);
+    }
+
+    private String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    private void serveResource(Context ctx, String resourcePath, String contentType) throws IOException {
+        try (InputStream input = EmbeddedWebServer.class.getResourceAsStream(resourcePath)) {
+            if (input == null) {
+                ctx.status(404);
+                return;
+            }
+            ctx.contentType(contentType);
+            ctx.result(input.readAllBytes());
+        }
+    }
+
+    private void serveSharePage(Context ctx) throws IOException {
+        ctx.header("Cache-Control", "no-store");
+        ctx.header("Referrer-Policy", "no-referrer");
+        ctx.header("X-Content-Type-Options", "nosniff");
+        serveResource(ctx, "/public/share.html", "text/html; charset=utf-8");
     }
 
     private void handleLogin(Context ctx) {
@@ -169,12 +334,29 @@ public class EmbeddedWebServer implements AutoCloseable {
             ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Thiếu itemId cần chia sẻ"));
             return;
         }
-        if (req.permission() == null) {
-            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Thiếu quyền chia sẻ"));
+        if (req.permission() == null || req.permission() == SharePermission.EDIT) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Quyền chia sẻ không hợp lệ."));
+            return;
+        }
+        if (req.rawPassword() != null && !req.rawPassword().isBlank()
+                && (req.rawPassword().length() < 8 || req.rawPassword().length() > 128)) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Mật khẩu chia sẻ phải dài từ 8 đến 128 ký tự."));
             return;
         }
         if (!itemRepository.findOwnerId(req.itemId()).filter(currentUser.userId()::equals).isPresent()) {
             ctx.status(404).json(ApiResponse.error(ErrorCode.FILE_NOT_FOUND));
+            return;
+        }
+        if (webFileService == null) {
+            ctx.status(503).json(ApiResponse.error(ErrorCode.INTERNAL_ERROR, "Dịch vụ chia sẻ tệp chưa sẵn sàng."));
+            return;
+        }
+        webFileService.findShareableFile(req.itemId());
+        long now = System.currentTimeMillis();
+        long expiresAt = req.expiresAt() == null ? now + DEFAULT_SHARE_LIFETIME_MS : req.expiresAt();
+        if (expiresAt <= now || expiresAt > now + MAX_SHARE_LIFETIME_MS) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST,
+                    "Thời hạn chia sẻ phải nằm trong 1 năm kể từ hiện tại."));
             return;
         }
 
@@ -183,22 +365,56 @@ public class EmbeddedWebServer implements AutoCloseable {
                 req.itemId(),
                 req.rawPassword(),
                 req.permission(),
-                req.expiresAt()
+                expiresAt
         );
 
         String extIp = (upnpService != null) ? upnpService.getExternalIpAddress() : null;
         String baseUrl = config.resolveShareBaseUrl(extIp, NetworkIpUtils.getLocalLanIp());
-        String fullShareUrl = baseUrl + "/s/" + created.shareToken();
+        String fullShareUrl = baseUrl + "/share/" + created.shareToken();
 
         ShareLinkResponse res = new ShareLinkResponse(
                 created.linkId(),
+                created.itemId(),
+                webFileService.findShareableFile(created.itemId()).itemName(),
                 created.shareToken(),
                 fullShareUrl,
                 created.permission(),
                 created.isPasswordProtected(),
-                created.expiresAt()
+                created.expiresAt(),
+                created.createdAt()
         );
         ctx.json(ApiResponse.ok(res));
+    }
+
+    private void handleListShareLinks(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        String extIp = (upnpService != null) ? upnpService.getExternalIpAddress() : null;
+        String baseUrl = config.resolveShareBaseUrl(extIp, NetworkIpUtils.getLocalLanIp());
+        ctx.json(ApiResponse.ok(shareLinkRepository.findByOwner(user.userId()).stream()
+                .map(link -> new ShareLinkResponse(
+                        link.linkId(),
+                        link.itemId(),
+                        itemRepository.findItemByOwner(user.userId(), link.itemId())
+                                .map(FileMetadata::itemName)
+                                .orElse("Tệp không còn khả dụng"),
+                        link.shareToken(),
+                        baseUrl + "/share/" + link.shareToken(),
+                        link.permission(),
+                        link.isPasswordProtected(),
+                        link.expiresAt(),
+                        link.createdAt()))
+                .toList()));
+    }
+
+    private void handleRevokeShareLink(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!shareLinkRepository.deleteByOwner(user.userId(), ctx.pathParam("linkId"))) {
+            ctx.status(404).json(ApiResponse.error(ErrorCode.SHARE_LINK_NOT_FOUND));
+            return;
+        }
+        ctx.json(ApiResponse.ok("Đã thu hồi liên kết chia sẻ."));
     }
 
     private void handleListFirewallRules(Context ctx) {
@@ -274,7 +490,14 @@ public class EmbeddedWebServer implements AutoCloseable {
     }
 
     private void handleAccessShareLink(Context ctx) {
-        String token = ctx.pathParam("token");
+        streamShare(ctx, ctx.pathParam("token"));
+    }
+
+    private void handleAccessShareContent(Context ctx) {
+        streamShare(ctx, ctx.pathParam("token"));
+    }
+
+    private void streamShare(Context ctx, String token) {
         var linkOpt = shareLinkRepository.findByToken(token);
 
         if (linkOpt.isEmpty()) {
@@ -290,89 +513,61 @@ public class EmbeddedWebServer implements AutoCloseable {
         }
 
         if (link.isPasswordProtected()) {
-            String inputPwd = ctx.queryParam("pwd");
-            if (inputPwd == null) {
-                inputPwd = ctx.header("X-Share-Password");
+            String remoteIp = ctx.req().getRemoteAddr();
+            long now = System.currentTimeMillis();
+            if (shareLinkRepository.isPasswordBlocked(token, remoteIp, now)) {
+                ctx.header("Retry-After", String.valueOf(Duration.ofMillis(PASSWORD_LOCK_MS).toSeconds()));
+                ctx.status(429).json(ApiResponse.error(ErrorCode.ACCESS_DENIED, "Quá nhiều lần thử. Thử lại sau 15 phút."));
+                return;
             }
+            String inputPwd = ctx.header("X-Share-Password");
             if (inputPwd == null || inputPwd.isBlank()) {
                 ctx.status(401).json(ApiResponse.error(ErrorCode.SHARE_PASSWORD_REQUIRED));
                 return;
             }
-            if (!link.passwordHash().equals(HashUtils.sha256(inputPwd))) {
+            if (!shareLinkRepository.verifyPassword(link, inputPwd)) {
+                long lockedUntil = shareLinkRepository.recordPasswordFailure(token, remoteIp, now);
+                if (lockedUntil > now) {
+                    ctx.header("Retry-After", String.valueOf(Duration.ofMillis(PASSWORD_LOCK_MS).toSeconds()));
+                    ctx.status(429).json(ApiResponse.error(ErrorCode.ACCESS_DENIED, "Quá nhiều lần thử. Thử lại sau 15 phút."));
+                    return;
+                }
                 ctx.status(403).json(ApiResponse.error(ErrorCode.SHARE_INVALID_PASSWORD));
                 return;
             }
+            shareLinkRepository.clearPasswordFailures(token, remoteIp);
         }
 
-        var locOpt = itemRepository.findFileLocation(link.itemId());
-        if (locOpt.isEmpty()) {
-            ctx.status(404).json(ApiResponse.error(ErrorCode.FILE_NOT_FOUND));
+        if (webFileService == null) {
+            ctx.status(503).json(ApiResponse.error(ErrorCode.INTERNAL_ERROR, "Dịch vụ chia sẻ tệp chưa sẵn sàng."));
             return;
         }
-
-        CloudItemRepository.StoredFileLocation location = locOpt.get();
-        FileMetadata meta = location.metadata();
-
-        if (config.getNodeId().equals(location.storageNode().nodeId())) {
-            Path physicalFile = localStorageService.resolvePhysicalFilePath(meta.itemId(), meta.versionNumber());
-            streamFileWithRangeSupport(ctx, physicalFile, meta, link.permission());
-        } else {
-            ctx.status(501).result("Đang chuyển tiếp luồng dữ liệu từ Slave Node: " + location.storageNode().nodeName());
-        }
-    }
-
-    private void streamFileWithRangeSupport(Context ctx, Path filePath, FileMetadata meta, SharePermission permission) {
-        if (!Files.exists(filePath)) {
+        FileMetadata meta;
+        try {
+            meta = webFileService.findShareableFile(link.itemId());
+        } catch (CloudException e) {
             ctx.status(404).json(ApiResponse.error(ErrorCode.FILE_NOT_FOUND));
             return;
         }
 
         try {
-            long fileSize = Files.size(filePath);
-            String mimeType = (meta.mimeType() != null) ? meta.mimeType() : MimeTypeUtils.detectMimeType(filePath);
-
-            boolean forceDownload = "true".equalsIgnoreCase(ctx.queryParam("download"));
-            boolean canPreview = MimeTypeUtils.isPreviewable(mimeType);
-            String disposition = (!forceDownload && (permission == SharePermission.VIEW_ONLY || canPreview))
-                    ? "inline"
-                    : "attachment";
-
+            String mimeType = meta.mimeType() != null ? meta.mimeType() : MimeTypeUtils.detectByFileName(meta.itemName());
+            boolean preview = link.permission() == SharePermission.VIEW_ONLY
+                    && MimeTypeUtils.isPreviewable(mimeType)
+                    && !isActiveContentType(mimeType);
+            String disposition = preview ? "inline" : "attachment";
+            String encodedName = URLEncoder.encode(meta.itemName(), StandardCharsets.UTF_8).replace("+", "%20");
             ctx.header("Content-Type", mimeType);
-            ctx.header("Content-Disposition", disposition + "; filename=\"" + meta.itemName() + "\"");
-            ctx.header("Accept-Ranges", "bytes");
-
-            String rangeHeader = ctx.header("Range");
-            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-                String[] ranges = rangeHeader.substring(6).split("-");
-                long start = Long.parseLong(ranges[0]);
-                long end = (ranges.length > 1 && !ranges[1].isEmpty()) ? Long.parseLong(ranges[1]) : fileSize - 1;
-                long contentLength = end - start + 1;
-
-                ctx.status(206);
-                ctx.header("Content-Range", "bytes " + start + "-" + end + "/" + fileSize);
-                ctx.header("Content-Length", String.valueOf(contentLength));
-
-                try (RandomAccessFile raf = new RandomAccessFile(filePath.toFile(), "r");
-                     OutputStream out = ctx.outputStream()) {
-                    raf.seek(start);
-                    byte[] buffer = new byte[8192];
-                    long remaining = contentLength;
-                    while (remaining > 0) {
-                        int read = raf.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-                        if (read == -1) break;
-                        out.write(buffer, 0, read);
-                        remaining -= read;
-                    }
-                }
-            } else {
-                ctx.header("Content-Length", String.valueOf(fileSize));
-                try (InputStream in = Files.newInputStream(filePath);
-                     OutputStream out = ctx.outputStream()) {
-                    in.transferTo(out);
-                }
-            }
-        } catch (Exception e) {
-            System.err.println("[Web Server] Lỗi truyền tải file: " + e.getMessage());
+            ctx.header("Content-Disposition", disposition + "; filename*=UTF-8''" + encodedName);
+            ctx.header("X-Content-Type-Options", "nosniff");
+            ctx.header("Cache-Control", "no-store");
+            ctx.header("Referrer-Policy", "no-referrer");
+            ctx.header("X-Frame-Options", "SAMEORIGIN");
+            ctx.header("X-Share-Preview", Boolean.toString(preview));
+            ctx.header("Content-Length", String.valueOf(meta.fileSize()));
+            webFileService.downloadShared(meta.itemId(), ctx.outputStream());
+        } catch (IOException e) {
+            throw new CloudException("FILE_READ_ERROR", "Không thể truyền tệp chia sẻ.", e);
         }
     }
 
@@ -385,4 +580,6 @@ public class EmbeddedWebServer implements AutoCloseable {
 
     private record TwoFactorCodeRequest(String code) {}
     private record FirewallRuleRequest(String ipAddress, String reason) {}
+    private record CreateFolderRequest(String parentId, String name) {}
+    private record RenameItemRequest(String name) {}
 }

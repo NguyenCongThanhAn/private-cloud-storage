@@ -45,6 +45,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
     private final UserRepository userRepository;
     private final PortForwardingService upnpService;
     private final Set<Socket> authenticatedAgentConnections = ConcurrentHashMap.newKeySet();
+    private final Set<Socket> authenticatedClusterConnections = ConcurrentHashMap.newKeySet();
     private final Map<Socket, UserProfileResponse> authenticatedUsers = new ConcurrentHashMap<>();
     private final Map<Socket, String> authenticatedAgentTokenFingerprints = new ConcurrentHashMap<>();
 
@@ -83,8 +84,14 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 UserProfileResponse user = requireAuthenticatedAgent(clientSocket, false);
                 yield handleChunkUpload(frame.payload(), user, clientSocket);
             }
+            case CHUNK_UPLOAD_ABORT -> {
+                UserProfileResponse user = requireAuthenticatedAgent(clientSocket, false);
+                yield handleChunkUploadAbort(frame.payload(), user, clientSocket);
+            }
             case CHUNK_DOWNLOAD_REQ -> {
-                requireAuthenticatedAgent(clientSocket, true);
+                if (!authenticatedClusterConnections.contains(clientSocket)) {
+                    requireAuthenticatedAgent(clientSocket, false);
+                }
                 yield handleChunkDownload(frame.payload(), clientSocket);
             }
             default ->
@@ -103,13 +110,10 @@ public class NodePacketDispatcher implements PacketDispatcher {
         }
 
         if (req.senderType() == DiscoveryPacket.SenderType.STORAGE_NODE) {
-            if (!config.isMaster()) {
-                throw new NetworkNodeException("ACCESS_DENIED", "Chỉ Master Node mới tiếp nhận đăng ký Slave Node.");
-            }
             if (!config.getClusterSecret().equals(req.authToken())) {
                 throw new NetworkNodeException("UNAUTHORIZED", "Sai mã bảo mật cụm (cluster.secret).");
             }
-            if (req.nodeInfo() != null && nodeRepository != null) {
+            if (config.isMaster() && req.nodeInfo() != null && nodeRepository != null) {
                 NodeInfo updatedNode = new NodeInfo(
                         req.nodeInfo().nodeId(),
                         req.nodeInfo().nodeName(),
@@ -123,6 +127,11 @@ public class NodePacketDispatcher implements PacketDispatcher {
                         System.currentTimeMillis()
                 );
                 nodeRepository.upsertNode(updatedNode);
+            } else if (!config.isMaster()) {
+                authenticatedClusterConnections.add(clientSocket);
+                authenticatedAgentTokenFingerprints.put(
+                        clientSocket,
+                        UploadAuthorizationToken.fingerprint(config.getClusterSecret()));
             }
         }
         if (req.senderType() == DiscoveryPacket.SenderType.AGENT) {
@@ -364,7 +373,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
     ) {
         BinarySerializer.ChunkPacketPayload chunkPacket = BinarySerializer.decodeChunkUpload(payload);
         if (!UploadAuthorizationToken.isValid(
-                chunkPacket.uploadAuthorization(),
+                chunkPacket.storageAuthorization(),
                 config.getClusterSecret(),
                 user != null ? user.userId() : null,
                 chunkPacket.itemId(),
@@ -393,6 +402,34 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 BinarySerializer.encodeChunkAck(ack)
         );
     }
+
+    private BinaryPacketCodec.BinaryFrame handleChunkUploadAbort(
+            byte[] payload,
+            UserProfileResponse user,
+            Socket clientSocket
+    ) {
+        BinarySerializer.ChunkPacketPayload upload = BinarySerializer.decodeChunkUpload(payload);
+        if (!UploadAuthorizationToken.isValidForUploadAbort(
+                upload.storageAuthorization(),
+                config.getClusterSecret(),
+                user != null ? user.userId() : null,
+                upload.itemId(),
+                upload.versionNumber(),
+                config.getNodeId(),
+                authenticatedAgentTokenFingerprints.get(clientSocket),
+                System.currentTimeMillis())) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Yêu cầu hủy upload không có quyền hợp lệ.");
+        }
+        ChunkAckPayload ack = chunkStorageService.deleteItemStorage(upload.itemId())
+                ? ChunkAckPayload.ok(upload.itemId(), -1)
+                : ChunkAckPayload.fail(upload.itemId(), -1, ErrorCode.CHUNK_WRITE_ERROR);
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.CHUNK_ACK,
+                BinarySerializer.encodeChunkAck(ack)
+        );
+    }
 // =========================================================================
 // 7. ĐỌC MẢNH DỮ LIỆU TRẢ VỀ (CHUNK_DOWNLOAD_REQ -> CHUNK_DOWNLOAD_RES)
 // =========================================================================
@@ -401,8 +438,16 @@ public class NodePacketDispatcher implements PacketDispatcher {
 // Dùng chung định dạng ChunkPacketPayload của BinarySerializer (chunkData rỗng ở phía Request)
         BinarySerializer.ChunkPacketPayload req = BinarySerializer.decodeChunkUpload(payload);
         UserProfileResponse user = authenticatedUsers.get(clientSocket);
-        if (user == null || !userRepository.ownsItem(user.userId(), req.itemId())) {
-            throw new NetworkNodeException("ACCESS_DENIED", "Không thể xác minh quyền sở hữu tệp trên Storage Node này.");
+        if (!UploadAuthorizationToken.isValidForDownload(
+                req.storageAuthorization(),
+                config.getClusterSecret(),
+                user != null ? user.userId() : null,
+                req.itemId(),
+                req.versionNumber(),
+                config.getNodeId(),
+                authenticatedAgentTokenFingerprints.get(clientSocket),
+                System.currentTimeMillis())) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Yêu cầu tải xuống không có quyền hợp lệ hoặc đã hết hạn.");
         }
         byte[] chunkData = chunkStorageService.readChunk(req.itemId(), req.versionNumber(), req.metadata());
         BinarySerializer.ChunkPacketPayload resPayload = new BinarySerializer.ChunkPacketPayload(
@@ -453,6 +498,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
     @Override
     public void connectionClosed(Socket clientSocket) {
         authenticatedAgentConnections.remove(clientSocket);
+        authenticatedClusterConnections.remove(clientSocket);
         authenticatedUsers.remove(clientSocket);
         authenticatedAgentTokenFingerprints.remove(clientSocket);
     }

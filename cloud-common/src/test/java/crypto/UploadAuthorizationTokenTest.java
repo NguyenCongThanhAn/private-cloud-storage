@@ -11,9 +11,15 @@ class UploadAuthorizationTokenTest {
         String fingerprint = UploadAuthorizationToken.fingerprint("agent-access-token");
         String token = UploadAuthorizationToken.issue(
                 "cluster-secret", "user-1", "item-1", 2, "node-1", 10_000L, fingerprint);
+        String downloadToken = UploadAuthorizationToken.issueForDownload(
+                "cluster-secret", "user-1", "item-1", 2, "node-1", 10_000L, fingerprint);
 
         assertTrue(UploadAuthorizationToken.isValid(
                 token, "cluster-secret", "user-1", "item-1", 2, "node-1", fingerprint, 9_000L));
+        assertFalse(UploadAuthorizationToken.isValidForDownload(
+                token, "cluster-secret", "user-1", "item-1", 2, "node-1", fingerprint, 9_000L));
+        assertTrue(UploadAuthorizationToken.isValidForDownload(
+                downloadToken, "cluster-secret", "user-1", "item-1", 2, "node-1", fingerprint, 9_000L));
         assertTrue(UploadAuthorizationToken.isValid(
                 token, "cluster-secret", null, "item-1", 2, "node-1", fingerprint, 9_000L));
         assertFalse(UploadAuthorizationToken.isValid(

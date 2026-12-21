@@ -16,7 +16,7 @@ public final class CloudConstants {
 
     // --- Cấu hình File & Chunking ---
     public static final int DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // 4MB mỗi mảnh
-    public static final int SHARE_TOKEN_LENGTH = 10; // Độ dài mã token trên link chia sẻ (VD: /s/a8F9k2LmPq)
+    public static final int SHARE_TOKEN_LENGTH = 32;
 
     // --- Custom HTTP Headers (Dùng khi truyền binary chunk hoặc xác thực) ---
     public static final String HEADER_AUTH_TOKEN = "X-Cloud-Token";

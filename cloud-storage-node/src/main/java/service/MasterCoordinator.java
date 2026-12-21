@@ -32,6 +32,7 @@ public class MasterCoordinator implements AutoCloseable {
     private CloudItemRepository itemRepository;
     private ShareLinkRepository shareLinkRepository;
     private FirewallRepository firewallRepository;
+    private WebFileService webFileService;
     private EmbeddedWebServer webServer;
     private ScheduledExecutorService healthMonitorExecutor;
 
@@ -54,6 +55,8 @@ public class MasterCoordinator implements AutoCloseable {
         this.webServer = new EmbeddedWebServer(config, itemRepository, shareLinkRepository, chunkStorage, upnpService);
         this.webServer.setUserRepository(userRepository);
         this.webServer.setFirewallRepository(firewallRepository);
+        this.webFileService = new WebFileService(config, nodeRepository, itemRepository, chunkStorage);
+        this.webServer.setWebFileService(webFileService);
         this.webServer.start();
 
         String pubEndpoint = config.resolvePublicTcpEndpoint(upnpService.getExternalIpAddress());

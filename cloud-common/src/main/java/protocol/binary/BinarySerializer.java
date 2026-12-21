@@ -213,7 +213,7 @@ public final class BinarySerializer {
             int versionNumber,
             ChunkMetadata metadata,
             byte[] chunkData,
-            String uploadAuthorization) {
+            String storageAuthorization) {
 
         public ChunkPacketPayload(String itemId, int versionNumber, ChunkMetadata metadata, byte[] chunkData) {
             this(itemId, versionNumber, metadata, chunkData, null);
@@ -232,7 +232,7 @@ public final class BinarySerializer {
             dos.writeLong(meta.offset());
             dos.writeInt(meta.chunkSize());
             writeString(dos, meta.chunkHash());
-            writeString(dos, payload.uploadAuthorization());
+            writeString(dos, payload.storageAuthorization());
             byte[] bytes = payload.chunkData();
             dos.writeInt(bytes.length);
             dos.write(bytes);
@@ -251,11 +251,11 @@ public final class BinarySerializer {
             int chunkSize = dis.readInt();
             String chunkHash = readString(dis);
             ChunkMetadata meta = new ChunkMetadata(chunkIndex, offset, chunkSize, chunkHash, false);
-            String uploadAuthorization = readString(dis);
+            String storageAuthorization = readString(dis);
             int dataLen = dis.readInt();
             byte[] chunkData = new byte[dataLen];
             dis.readFully(chunkData);
-            return new ChunkPacketPayload(itemId, versionNumber, meta, chunkData, uploadAuthorization);
+            return new ChunkPacketPayload(itemId, versionNumber, meta, chunkData, storageAuthorization);
         } catch (IOException e) {
             throw new StorageException("DECODE_ERROR", "Lỗi giải gói ChunkPacketPayload", e);
         }

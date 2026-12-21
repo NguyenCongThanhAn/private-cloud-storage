@@ -36,9 +36,37 @@ public final class UploadAuthorizationToken {
             long expiresAt,
             String agentFingerprint
     ) {
+        return issueForPurpose(
+                "UPLOAD", clusterSecret, userId, itemId, version, targetNodeId, expiresAt, agentFingerprint);
+    }
+
+    public static String issueForDownload(
+            String clusterSecret,
+            String userId,
+            String itemId,
+            int version,
+            String targetNodeId,
+            long expiresAt,
+            String agentFingerprint
+    ) {
+        return issueForPurpose(
+                "DOWNLOAD", clusterSecret, userId, itemId, version, targetNodeId, expiresAt, agentFingerprint);
+    }
+
+    private static String issueForPurpose(
+            String purpose,
+            String clusterSecret,
+            String userId,
+            String itemId,
+            int version,
+            String targetNodeId,
+            long expiresAt,
+            String agentFingerprint
+    ) {
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (DataOutputStream out = new DataOutputStream(bytes)) {
+                out.writeUTF(purpose);
                 out.writeUTF(userId);
                 out.writeUTF(itemId);
                 out.writeInt(version);
@@ -65,6 +93,49 @@ public final class UploadAuthorizationToken {
             String agentFingerprint,
             long now
     ) {
+        return isValidForPurpose(
+                "UPLOAD", token, clusterSecret, userId, itemId, version, targetNodeId, agentFingerprint, now);
+    }
+
+    public static boolean isValidForUploadAbort(
+            String token,
+            String clusterSecret,
+            String userId,
+            String itemId,
+            int version,
+            String targetNodeId,
+            String agentFingerprint,
+            long now
+    ) {
+        return isValidForPurpose(
+                "UPLOAD", token, clusterSecret, userId, itemId, version, targetNodeId, agentFingerprint, now);
+    }
+
+    public static boolean isValidForDownload(
+            String token,
+            String clusterSecret,
+            String userId,
+            String itemId,
+            int version,
+            String targetNodeId,
+            String agentFingerprint,
+            long now
+    ) {
+        return isValidForPurpose(
+                "DOWNLOAD", token, clusterSecret, userId, itemId, version, targetNodeId, agentFingerprint, now);
+    }
+
+    private static boolean isValidForPurpose(
+            String purpose,
+            String token,
+            String clusterSecret,
+            String userId,
+            String itemId,
+            int version,
+            String targetNodeId,
+            String agentFingerprint,
+            long now
+    ) {
         if (token == null || clusterSecret == null || clusterSecret.isBlank()) {
             return false;
         }
@@ -80,6 +151,7 @@ public final class UploadAuthorizationToken {
                 return false;
             }
             try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload))) {
+                String tokenPurpose = in.readUTF();
                 String tokenUserId = in.readUTF();
                 String tokenItemId = in.readUTF();
                 int tokenVersion = in.readInt();
@@ -87,6 +159,7 @@ public final class UploadAuthorizationToken {
                 long expiresAt = in.readLong();
                 String tokenFingerprint = in.readUTF();
                 return in.available() == 0
+                        && tokenPurpose.equals(purpose)
                         && expiresAt >= now
                         && (userId == null || tokenUserId.equals(userId))
                         && tokenItemId.equals(itemId)

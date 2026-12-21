@@ -114,4 +114,48 @@ class RepositoryIntegrationTest {
         firewall.unblockIp("127.0.0.1");
         assertFalse(firewall.isBlocked("127.0.0.1"));
     }
+
+    @Test
+    void folderOperationsAreOwnerScopedAndSoftDeleteTheEntireTree() {
+        String ownerId = userRepository.findAllUsers().get(0).userId();
+        FileMetadata parent = itemRepository.createDirectory(ownerId, null, "Documents");
+        FileMetadata child = itemRepository.createDirectory(ownerId, parent.itemId(), "Reports");
+        assertTrue(itemRepository.ownsDirectory(ownerId, parent.itemId()));
+        assertFalse(itemRepository.ownsDirectory("not-the-owner", parent.itemId()));
+
+        NodeInfo node = new NodeInfo(
+                "local-node", "Local", "127.0.0.1", null, 9000,
+                10_000_000L, 10_000_000L, NodeInfo.NodeStatus.ONLINE,
+                NodeInfo.NodeRole.MASTER, System.currentTimeMillis());
+        nodeRepository.upsertNode(node);
+        FileMetadata storedFile = new FileMetadata(
+                "nested-file", child.itemId(), "/Documents/Reports/report.txt", "report.txt",
+                "text/plain", false, 1, 123L, "hash", System.currentTimeMillis(),
+                false, Collections.emptyList());
+        itemRepository.recordSyncedFileVersion(ownerId, storedFile, node.nodeId(), "test-device");
+
+        itemRepository.renameItem(ownerId, parent.itemId(), "Archive");
+        assertEquals("/Archive", itemRepository.findItemByOwner(ownerId, parent.itemId()).orElseThrow().relativePath());
+        assertEquals("/Archive/Reports", itemRepository.findItemByOwner(ownerId, child.itemId()).orElseThrow().relativePath());
+
+        assertThrows(NetworkNodeException.class,
+                () -> itemRepository.renameItem("not-the-owner", parent.itemId(), "Stolen"));
+        itemRepository.softDeleteItem(ownerId, parent.itemId());
+        assertTrue(itemRepository.findItemByOwner(ownerId, parent.itemId()).isEmpty());
+        assertTrue(itemRepository.findItemByOwner(ownerId, child.itemId()).isEmpty());
+        assertTrue(itemRepository.findOwnerId(storedFile.itemId()).isEmpty());
+        assertTrue(itemRepository.findItemsByOwner(ownerId, null).isEmpty());
+    }
+
+    @Test
+    void storageReservationsPreventQuotaOvercommitAndCanBeReleased() {
+        var user = userRepository.createUser(
+                "small-quota", "small-quota@privatecloud.local", "password",
+                UserRole.USER, AccountTier.FREE, 5L);
+        String firstReservation = itemRepository.reserveStorage(user.userId(), 4L);
+        assertThrows(NetworkNodeException.class, () -> itemRepository.reserveStorage(user.userId(), 2L));
+        itemRepository.releaseStorageReservation(firstReservation);
+        String nextReservation = itemRepository.reserveStorage(user.userId(), 5L);
+        itemRepository.releaseStorageReservation(nextReservation);
+    }
 }

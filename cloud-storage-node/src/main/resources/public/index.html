@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Private Cloud</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/">Private Cloud</a>
+      <button id="logout" class="button button-quiet hidden" type="button">Đăng xuất</button>
+    </header>
+
+    <section id="login-panel" class="card login-panel">
+      <h1>Đăng nhập</h1>
+      <p class="muted">Truy cập kho tệp cá nhân của bạn.</p>
+      <form id="login-form">
+        <label>Tên tài khoản<input id="username" name="username" autocomplete="username" required></label>
+        <label>Mật khẩu<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+        <label id="otp-row" class="hidden">Mã xác thực 2 bước<input id="otp" name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"></label>
+        <button class="button button-primary" type="submit">Đăng nhập</button>
+      </form>
+      <p id="login-message" class="message" role="status"></p>
+    </section>
+
+    <section id="files-panel" class="card hidden">
+      <div class="files-heading">
+        <div>
+          <h1>Tệp của tôi</h1>
+          <nav id="breadcrumbs" class="breadcrumbs" aria-label="Đường dẫn thư mục"></nav>
+        </div>
+        <div class="toolbar">
+          <button id="new-folder" class="button button-secondary" type="button">Thư mục mới</button>
+          <label class="button button-primary upload-button">Tải tệp lên<input id="upload-input" type="file" multiple hidden></label>
+        </div>
+      </div>
+      <p id="file-message" class="message" role="status"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Tên</th><th>Loại</th><th>Kích thước</th><th>Cập nhật</th><th><span class="sr-only">Thao tác</span></th></tr></thead>
+          <tbody id="file-list"></tbody>
+        </table>
+      </div>
+      <p id="empty-state" class="empty-state hidden">Thư mục này chưa có tệp.</p>
+    </section>
+
+    <section id="shares-panel" class="card hidden">
+      <div class="files-heading">
+        <div>
+          <h2>Liên kết chia sẻ</h2>
+          <p class="muted">Quản lý và thu hồi các liên kết bạn đã tạo.</p>
+        </div>
+        <button id="refresh-shares" class="button button-secondary" type="button">Làm mới</button>
+      </div>
+      <p id="share-message" class="message" role="status"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Tệp</th><th>Liên kết</th><th>Quyền</th><th>Bảo vệ</th><th>Hết hạn</th><th><span class="sr-only">Thao tác</span></th></tr></thead>
+          <tbody id="share-list"></tbody>
+        </table>
+      </div>
+      <p id="shares-empty" class="empty-state hidden">Bạn chưa tạo liên kết chia sẻ nào.</p>
+    </section>
+
+    <dialog id="share-dialog" class="share-dialog">
+      <form id="share-form">
+        <h2>Chia sẻ tệp</h2>
+        <p id="share-file-name" class="muted"></p>
+        <label>Quyền truy cập
+          <select id="share-permission">
+            <option value="VIEW_ONLY">Chỉ xem</option>
+            <option value="DOWNLOAD">Tải xuống</option>
+          </select>
+        </label>
+        <label>Mật khẩu tùy chọn (tối thiểu 8 ký tự)
+          <input id="share-password" type="password" minlength="8" maxlength="128" autocomplete="new-password">
+        </label>
+        <label>Liên kết hết hạn sau
+          <select id="share-expiry">
+            <option value="1">1 ngày</option>
+            <option value="7" selected>7 ngày</option>
+            <option value="30">30 ngày</option>
+            <option value="365">365 ngày</option>
+          </select>
+        </label>
+        <p id="share-dialog-message" class="message" role="status"></p>
+        <div class="share-dialog-actions">
+          <button id="share-cancel" class="button button-quiet" type="button">Hủy</button>
+          <button class="button button-primary" type="submit">Tạo liên kết</button>
+        </div>
+      </form>
+    </dialog>
+  </main>
+</body>
+</html>

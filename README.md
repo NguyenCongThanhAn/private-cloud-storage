@@ -59,3 +59,28 @@ The Master applies persisted IP block rules to incoming TCP connections. With no
 Protect these management requests with the administrator's bearer token and TLS.
 
 TCP uploads require a short-lived authorization grant from the Master. The grant is bound to the Agent's access token, file, version, and selected storage node; all cluster nodes must share the same `cluster.secret`. Upgrade the Master, Slaves, and sync Agent together because the binary upload protocol now carries this grant.
+
+### Browser file management
+
+Open the Master Web address in a browser to sign in and manage your private files. The browser UI supports folder navigation, folder creation, file upload/download, rename, and soft deletion. Uploads are sent as raw request bodies and routed by the Master to an available storage node. Account quota is checked before accepting an upload. Deleting a folder also soft-deletes its descendants; stored bytes are retained.
+
+The corresponding authenticated endpoints are:
+
+- `GET /api/v1/files?parentId=<folder-id>` (omit `parentId` for the root)
+- `POST /api/v1/files/folders` with `{"parentId":"<folder-id-or-null>","name":"Documents"}`
+- `PUT /api/v1/files/upload?parentId=<folder-id>&name=<file-name>` with raw file bytes as the request body; the server determines MIME type from the filename and ignores client-supplied content types
+- `GET /api/v1/files/<item-id>/download`
+- `PUT /api/v1/files/<item-id>` with `{"name":"new-name"}`
+- `DELETE /api/v1/files/<item-id>`
+
+All endpoints except login require the account's bearer token. New files are stored in the cluster and downloaded through the Master, including files stored on Slave nodes.
+
+### Secure file sharing
+
+Use the **Chia sẻ** action on a file to create a public link or a password-protected link. Links expire after 7 days by default; choose a lifetime up to 365 days. Passwords must be at least 8 characters and are stored using PBKDF2-HMAC-SHA256. After five incorrect attempts from the same IP, password access is locked for 15 minutes. Share links are bearer credentials: send them only to intended recipients and use HTTPS whenever the server is reachable over an untrusted network.
+
+- `POST /api/v1/shares` with `{"itemId":"<file-id>","rawPassword":"optional-password","permission":"VIEW_ONLY","expiresAt":<unix-milliseconds>}`; `rawPassword` may be `null`, and permission is `VIEW_ONLY` or `DOWNLOAD`.
+- `GET /api/v1/shares` lists the authenticated user's links.
+- `DELETE /api/v1/shares/<link-id>` revokes a link.
+- Recipients open the returned `/share/<token>` page. Passwords are submitted in the `X-Share-Password` header, never in the URL.
+- Share downloads are proxied through the Master even when the file is stored on a Slave. Link access stops when it expires, is revoked, or the underlying file is deleted.
