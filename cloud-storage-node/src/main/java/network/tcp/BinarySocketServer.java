@@ -6,6 +6,7 @@ import config.NodeConfig;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
+import util.TlsContextFactory;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -38,7 +39,10 @@ public class BinarySocketServer implements AutoCloseable {
     public void start() {
         if (running) return;
         try {
-            this.serverSocket = new ServerSocket(config.getTcpPort());
+            this.serverSocket = config.isTlsEnabled()
+                    ? TlsContextFactory.createServerSocket(config.getTcpPort(),
+                            config.getTlsKeyStorePath(), config.getTlsKeyStorePassword())
+                    : new ServerSocket(config.getTcpPort());
             this.running = true;
 
             this.acceptThread = new Thread(this::acceptLoop, "tcp-binary-acceptor");
@@ -57,7 +61,15 @@ public class BinarySocketServer implements AutoCloseable {
                 String clientIp = clientSocket.getInetAddress().getHostAddress();
 
                 // Kiểm tra tường lửa (Firewall Rules) ngay tại tầng Socket
-                if (firewallCheck != null && !firewallCheck.test(clientIp)) {
+                boolean allowed;
+                try {
+                    allowed = firewallCheck == null || firewallCheck.test(clientIp);
+                } catch (RuntimeException e) {
+                    System.err.println("[Firewall] Không thể kiểm tra rule cho " + clientIp
+                            + "; từ chối kết nối an toàn: " + e.getMessage());
+                    allowed = false;
+                }
+                if (!allowed) {
                     System.err.println("[Firewall] Chặn kết nối trái phép từ IP: " + clientIp);
                     clientSocket.close();
                     continue;

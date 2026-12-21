@@ -107,11 +107,25 @@ public class CloudItemRepository {
                     );
                     return Optional.of(new StoredFileLocation(meta, node, rs.getString("physical_path")));
                 }
+
             }
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi tìm vị trí lưu trữ tệp tin", e);
         }
         return Optional.empty();
+    }
+
+    public Optional<String> findOwnerId(String itemId) {
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT owner_id FROM cloud_items WHERE id = ? AND is_deleted = 0")) {
+            ps.setString(1, itemId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(rs.getString("owner_id")) : Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi xác minh chủ sở hữu tệp", e);
+        }
     }
 
     public void recordSyncedFileVersion(String ownerId, FileMetadata meta, String targetNodeId, String deviceId) {

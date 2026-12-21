@@ -1,3 +1,4 @@
+import com.formdev.flatlaf.FlatLightLaf;
 import config.AgentConfig;
 import service.AgentEngine;
 import ui.AgentConfigDialog;
@@ -16,10 +17,8 @@ import java.util.Comparator;
 public class Main {
 
     public static void main(String[] args) {
-        try {
-            UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
-        } catch (Exception ignored) {
-        }
+        
+        FlatLightLaf.setup();
 
         // Kiểm tra cờ --dev-clean để tự động dọn dẹp dữ liệu chạy thử sau khi tắt app
         boolean isDevClean = Arrays.asList(args).contains("--dev-clean");

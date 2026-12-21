@@ -236,7 +236,7 @@ public class SlavePanel extends JPanel {
             return -1;
         }
         long start = System.nanoTime();
-        try (Socket socket = new Socket(hp.host(), hp.port()); OutputStream out = socket.getOutputStream(); InputStream in = socket.getInputStream()) {
+        try (Socket socket = engine.getConfig().createTcpClientSocket(hp.host(), hp.port()); OutputStream out = socket.getOutputStream(); InputStream in = socket.getInputStream()) {
             socket.setSoTimeout(3000);
             PacketSender.sendPing(out);
             BinaryPacketCodec.BinaryFrame frame = BinaryPacketCodec.readFrame(in);

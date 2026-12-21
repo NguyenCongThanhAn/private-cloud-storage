@@ -59,6 +59,8 @@ class BinaryProtocolEndToEndTest {
         DatabaseManager db = new DatabaseManager(tempDir.resolve("e2e.db"));
         NodeRepository nodeRepo = new NodeRepository(db);
         UserRepository userRepo = new UserRepository(db);
+        userRepo.createUser("e2e-admin", "e2e-admin@privatecloud.local", "e2e-test-password",
+                model.UserRole.ADMIN, model.AccountTier.FREE, model.AccountTier.FREE.getDefaultQuotaBytes());
         ChunkStorageService storageService = new ChunkStorageService(testConfig);
 
         NodePacketDispatcher dispatcher = new NodePacketDispatcher(testConfig, storageService, nodeRepo, userRepo, null);
@@ -86,13 +88,26 @@ class BinaryProtocolEndToEndTest {
             BinaryPacketCodec.BinaryFrame pong = BinaryPacketCodec.readFrame(in);
             assertEquals(PacketType.PONG, pong.type());
 
+            byte[] unauthorizedBytes = "x".getBytes(StandardCharsets.UTF_8);
+            ChunkMetadata unauthorizedChunk = new ChunkMetadata(
+                    0, 0L, unauthorizedBytes.length, HashUtils.sha256(unauthorizedBytes), false);
+            PacketSender.sendChunkUpload(out, new BinarySerializer.ChunkPacketPayload(
+                    "unauthorized-item", 1, unauthorizedChunk, unauthorizedBytes), BinaryPacketCodec.FLAG_NONE);
+            assertEquals(PacketType.ERROR, BinaryPacketCodec.readFrame(in).type());
+
             // 2. Test AGENT_AUTH_REQ -> AGENT_AUTH_RES
-            LoginRequest login = new LoginRequest("admin", "admin123", "dev-e2e-01", "TestPC", null);
+            LoginRequest login = new LoginRequest("e2e-admin", "e2e-test-password", "dev-e2e-01", "TestPC", null);
             PacketSender.sendAgentAuthReq(out, login);
             BinaryPacketCodec.BinaryFrame authFrame = BinaryPacketCodec.readFrame(in);
             assertEquals(PacketType.AGENT_AUTH_RES, authFrame.type());
             AuthResponse authRes = BinarySerializer.decodeAuthRes(authFrame.payload());
             assertNotNull(authRes.accessToken());
+
+            ChunkMetadata deniedChunk = new ChunkMetadata(
+                    0, 0L, unauthorizedBytes.length, HashUtils.sha256(unauthorizedBytes), false);
+            PacketSender.sendChunkUpload(out, new BinarySerializer.ChunkPacketPayload(
+                    "unauthorized-item", 1, deniedChunk, unauthorizedBytes, null), BinaryPacketCodec.FLAG_NONE);
+            assertEquals(PacketType.ERROR, BinaryPacketCodec.readFrame(in).type());
 
             // 3. Test SYNC_CHECK_REQ -> SYNC_CHECK_RES
             byte[] fileBytes = "Noi dung file test E2E qua TCP Binary Socket".getBytes(StandardCharsets.UTF_8);
@@ -114,7 +129,8 @@ class BinaryProtocolEndToEndTest {
 
             // 4. Test CHUNK_UPLOAD -> CHUNK_ACK
             BinarySerializer.ChunkPacketPayload uploadPayload = new BinarySerializer.ChunkPacketPayload(
-                    syncRes.itemId(), syncRes.targetVersion(), chunkMeta, fileBytes
+                    syncRes.itemId(), syncRes.targetVersion(), chunkMeta, fileBytes,
+                    syncRes.uploadAuthorization()
             );
             PacketSender.sendChunkUpload(out, uploadPayload, BinaryPacketCodec.FLAG_NONE);
             BinaryPacketCodec.BinaryFrame ackFrame = BinaryPacketCodec.readFrame(in);

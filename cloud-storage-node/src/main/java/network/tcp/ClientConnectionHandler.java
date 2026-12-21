@@ -61,6 +61,8 @@ public class ClientConnectionHandler implements Runnable {
             System.out.println("[TCP Server] Ngắt kết nối từ: " + remoteAddress);
         } catch (IOException e) {
             System.err.println("[TCP Server] Lỗi luồng dữ liệu với " + remoteAddress + ": " + e.getMessage());
+        } finally {
+            dispatcher.connectionClosed(clientSocket);
         }
     }
 

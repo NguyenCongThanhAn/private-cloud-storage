@@ -56,7 +56,7 @@ public class SlaveCoordinator implements AutoCloseable {
             return new BinarySerializer.NodeAuthResponse(false, "Địa chỉ Master không hợp lệ", null, null);
         }
 
-        try (Socket socket = new Socket(hp.host(), hp.port());
+        try (Socket socket = config.createTcpClientSocket(hp.host(), hp.port());
              OutputStream out = socket.getOutputStream();
              InputStream in = socket.getInputStream()) {
 

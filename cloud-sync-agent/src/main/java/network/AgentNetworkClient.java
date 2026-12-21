@@ -201,7 +201,7 @@ public class AgentNetworkClient {
     public AuthResponse login(String username, String password, String deviceId, String deviceName, String twoFactorCode) {
         HostPort master = resolveMasterEndpoint();
 
-        try (Socket socket = new Socket(master.host(), master.port()); OutputStream out = socket.getOutputStream(); InputStream in = socket.getInputStream()) {
+        try (Socket socket = config.createTcpClientSocket(master.host(), master.port()); OutputStream out = socket.getOutputStream(); InputStream in = socket.getInputStream()) {
 
             socket.setSoTimeout(10_000);
             socket.setTcpNoDelay(true);
@@ -263,7 +263,7 @@ public class AgentNetworkClient {
     }
 
     private SyncCheckResponse requestSyncPlanFromMaster(HostPort master, FileMetadata metadata, SyncAction action) {
-        try (Socket socket = new Socket(master.host(), master.port()); OutputStream out = socket.getOutputStream(); InputStream in = socket.getInputStream()) {
+        try (Socket socket = config.createTcpClientSocket(master.host(), master.port()); OutputStream out = socket.getOutputStream(); InputStream in = socket.getInputStream()) {
             socket.setSoTimeout(15_000);
             socket.setTcpNoDelay(true);
             performHandshake(out, in);
@@ -287,7 +287,7 @@ public class AgentNetworkClient {
         System.out.printf("[Sync] Bắt đầu đẩy '%s' (%d chunks) tới Node '%s' (%s:%d)...%n",
                 metadata.itemName(), metadata.getTotalChunks(), targetNode.nodeName(),
                 storageEndpoint.host(), storageEndpoint.port());
-        try (Socket socket = new Socket(storageEndpoint.host(), storageEndpoint.port()); OutputStream out = socket.getOutputStream(); InputStream in = socket.getInputStream()) {
+        try (Socket socket = config.createTcpClientSocket(storageEndpoint.host(), storageEndpoint.port()); OutputStream out = socket.getOutputStream(); InputStream in = socket.getInputStream()) {
             socket.setSoTimeout(30_000);
             performHandshake(out, in);
             List<ChunkMetadata> allChunks = metadata.chunks();
@@ -301,7 +301,8 @@ public class AgentNetworkClient {
                         syncPlan.itemId(),
                         syncPlan.targetVersion(),
                         chunk,
-                        chunkBytes
+                        chunkBytes,
+                        syncPlan.uploadAuthorization()
                 );
                 byte flags = (i == allChunks.size() - 1) ? BinaryPacketCodec.FLAG_LAST_CHUNK : BinaryPacketCodec.FLAG_NONE;
 // Sử dụng PacketSender.sendChunkUpload an toàn đa luồng

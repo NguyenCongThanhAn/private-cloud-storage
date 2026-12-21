@@ -88,7 +88,10 @@ public class NodeEngine {
                         (masterCoordinator != null) ? masterCoordinator.getUserRepository() : null,
                         upnpService
                 );
-                this.tcpServer = new BinarySocketServer(config, dispatcher, clientIp -> true);
+                this.tcpServer = new BinarySocketServer(config, dispatcher, clientIp ->
+                        masterCoordinator == null
+                                || masterCoordinator.getFirewallRepository() == null
+                                || !masterCoordinator.getFirewallRepository().isBlocked(clientIp));
                 this.tcpServer.start();
 
                 // 4. Khởi động luồng đồng bộ nếu là Slave

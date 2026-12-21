@@ -89,7 +89,7 @@ public class SlaveSyncClient implements AutoCloseable {
             return;
         }
 
-        try (Socket socket = new Socket(masterIp, masterPort);
+        try (Socket socket = config.createTcpClientSocket(masterIp, masterPort);
              OutputStream out = socket.getOutputStream();
              InputStream in = socket.getInputStream()) {
 

@@ -37,21 +37,23 @@ class RepositoryIntegrationTest {
 
     @Test
     void testDefaultAdminAndAgentAuthentication() {
-        // 1. Tài khoản mặc định admin / admin123 phải tồn tại
-        assertTrue(userRepository.verifyAdminCredentials("admin", "admin123"));
-        assertFalse(userRepository.verifyAdminCredentials("admin", "wrong-pass"));
+        // Default admin must no longer accept the historical hard-coded credential.
+        assertEquals("admin", userRepository.findAllUsers().get(0).username());
+        assertFalse(userRepository.verifyAdminCredentials("admin", "admin123"));
+        userRepository.createUser("test-admin", "test-admin@privatecloud.local", "correct-pass",
+                UserRole.ADMIN, AccountTier.FREE, AccountTier.FREE.getDefaultQuotaBytes());
 
         // 2. Đăng nhập từ Client Agent gắn với deviceId
-        LoginRequest loginReq = new LoginRequest("admin", "admin123", "device-win-01", "Desktop-Home", null);
+        LoginRequest loginReq = new LoginRequest("test-admin", "correct-pass", "device-win-01", "Desktop-Home", null);
         AuthResponse authRes = userRepository.authenticateAgent(loginReq, "192.168.1.25");
 
         assertNotNull(authRes.accessToken());
         assertNotNull(authRes.refreshToken());
-        assertEquals("admin", authRes.profile().username());
+        assertEquals("test-admin", authRes.profile().username());
         assertEquals(UserRole.ADMIN, authRes.profile().role());
 
         // 3. Sai mật khẩu phải ném lỗi UNAUTHORIZED
-        LoginRequest badReq = new LoginRequest("admin", "sai-mat-khau", "device-win-01", "Desktop-Home", null);
+        LoginRequest badReq = new LoginRequest("test-admin", "sai-mat-khau", "device-win-01", "Desktop-Home", null);
         assertThrows(NetworkNodeException.class, () -> userRepository.authenticateAgent(badReq, "192.168.1.25"));
     }
 
@@ -81,5 +83,35 @@ class RepositoryIntegrationTest {
         assertTrue(locationOpt.isPresent());
         assertEquals("node-2", locationOpt.get().storageNode().nodeId());
         assertEquals("/file-uuid-1/v1.dat", locationOpt.get().physicalPath());
+        assertEquals(adminId, itemRepository.findOwnerId("file-uuid-1").orElseThrow());
+        assertTrue(itemRepository.findOwnerId("missing-item").isEmpty());
+    }
+
+    @Test
+    void testTwoFactorIsRequiredAndFirewallRulesAreApplied() throws Exception {
+        String adminId = userRepository.findAllUsers().get(0).userId();
+        userRepository.resetUserPassword(adminId, "2fa-test-password");
+        try (var conn = dbManager.getConnection();
+             var ps = conn.prepareStatement(
+                     "UPDATE users SET two_factor_secret = ?, two_factor_enabled = 1 WHERE id = ?")) {
+            ps.setString(1, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+            ps.setString(2, adminId);
+            ps.executeUpdate();
+        }
+
+        AuthResponse challenge = userRepository.authenticateAgent(
+                new LoginRequest("admin", "2fa-test-password", "device-2fa", "2FA-Test", null), "127.0.0.1");
+        assertTrue(challenge.twoFactorRequired());
+        assertNull(challenge.accessToken());
+        assertThrows(NetworkNodeException.class, () -> userRepository.authenticateAgent(
+                new LoginRequest("admin", "2fa-test-password", "device-2fa", "2FA-Test", "abcdef"), "127.0.0.1"));
+
+        FirewallRepository firewall = new FirewallRepository(dbManager);
+        assertFalse(firewall.isBlocked("127.0.0.1"));
+        firewall.blockIp("127.0.0.1", "test");
+        assertTrue(firewall.isBlocked("127.0.0.1"));
+        assertEquals(1, firewall.findBlockedIps().size());
+        firewall.unblockIp("127.0.0.1");
+        assertFalse(firewall.isBlocked("127.0.0.1"));
     }
 }

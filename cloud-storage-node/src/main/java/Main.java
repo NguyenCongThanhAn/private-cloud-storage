@@ -1,3 +1,4 @@
+import com.formdev.flatlaf.FlatLightLaf;
 import config.NodeConfig;
 import service.NodeEngine;
 import ui.NodeSetupDialog;
@@ -20,10 +21,8 @@ public class Main {
             engine.startAsync().join();
             Runtime.getRuntime().addShutdownHook(new Thread(() -> engine.stopAsync().join()));
         } else {
-            try {
-                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
-            } catch (Exception ignored) {}
-
+            FlatLightLaf.setup();
+            
             SwingUtilities.invokeLater(() -> {
                 if (isFirstRun) {
                     NodeSetupDialog setupDialog = new NodeSetupDialog(null, engine);

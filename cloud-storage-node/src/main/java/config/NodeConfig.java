@@ -3,11 +3,13 @@ package config;
 import model.NodeInfo;
 import protocol.CloudConstants;
 import util.HardwareIdUtil;
+import util.TlsContextFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -34,6 +36,11 @@ public final class NodeConfig {
 
     private String tunnelWebUrl;
     private String tunnelTcpEndpoint;
+    private boolean tlsEnabled;
+    private Path tlsKeyStorePath;
+    private String tlsKeyStorePassword;
+    private Path tlsTrustStorePath;
+    private String tlsTrustStorePassword;
 
     private NodeConfig(Properties props, Path baseDir, Path configFilePath) {
         this.configFilePath = configFilePath;
@@ -58,6 +65,13 @@ public final class NodeConfig {
 
         this.tunnelWebUrl = normalizeUrl(props.getProperty("tunnel.web.url", ""));
         this.tunnelTcpEndpoint = props.getProperty("tunnel.tcp.endpoint", "").trim();
+        this.tlsEnabled = Boolean.parseBoolean(props.getProperty("tls.enabled", "false"));
+        String keyStorePath = props.getProperty("tls.keystore.path", "").trim();
+        this.tlsKeyStorePath = keyStorePath.isEmpty() ? null : Paths.get(keyStorePath).toAbsolutePath().normalize();
+        this.tlsKeyStorePassword = props.getProperty("tls.keystore.password", "");
+        String trustStorePath = props.getProperty("tls.truststore.path", "").trim();
+        this.tlsTrustStorePath = trustStorePath.isEmpty() ? null : Paths.get(trustStorePath).toAbsolutePath().normalize();
+        this.tlsTrustStorePassword = props.getProperty("tls.truststore.password", "");
     }
 
     public static NodeConfig loadOrCreate(String baseDirPath) {
@@ -88,6 +102,11 @@ public final class NodeConfig {
                 props.setProperty("cluster.secret", "secret-" + UUID.randomUUID().toString().substring(0, 8));
                 props.setProperty("tunnel.web.url", "");
                 props.setProperty("tunnel.tcp.endpoint", "");
+                props.setProperty("tls.enabled", "false");
+                props.setProperty("tls.keystore.path", "");
+                props.setProperty("tls.keystore.password", "");
+                props.setProperty("tls.truststore.path", "");
+                props.setProperty("tls.truststore.password", "");
 
                 try (OutputStream os = Files.newOutputStream(configFile)) {
                     props.store(os, "Private Cloud Storage Node Configuration");
@@ -163,6 +182,11 @@ public final class NodeConfig {
             props.setProperty("cluster.secret", clusterSecret);
             props.setProperty("tunnel.web.url", tunnelWebUrl);
             props.setProperty("tunnel.tcp.endpoint", tunnelTcpEndpoint);
+            props.setProperty("tls.enabled", String.valueOf(tlsEnabled));
+            props.setProperty("tls.keystore.path", tlsKeyStorePath == null ? "" : tlsKeyStorePath.toString());
+            props.setProperty("tls.keystore.password", tlsKeyStorePassword);
+            props.setProperty("tls.truststore.path", tlsTrustStorePath == null ? "" : tlsTrustStorePath.toString());
+            props.setProperty("tls.truststore.password", tlsTrustStorePassword);
 
             try (OutputStream os = Files.newOutputStream(configFilePath)) {
                 props.store(os, comment);
@@ -192,12 +216,15 @@ public final class NodeConfig {
 
     public String resolveShareBaseUrl(String upnpExternalIp, String localLanIp) {
         if (!tunnelWebUrl.isEmpty()) {
+            if (tlsEnabled && tunnelWebUrl.startsWith("http://")) {
+                return "https://" + tunnelWebUrl.substring("http://".length());
+            }
             return tunnelWebUrl;
         }
         if (upnpExternalIp != null && !upnpExternalIp.isBlank()) {
-            return "http://" + upnpExternalIp + ":" + webPort;
+            return (tlsEnabled ? "https://" : "http://") + upnpExternalIp + ":" + webPort;
         }
-        return "http://" + localLanIp + ":" + webPort;
+        return (tlsEnabled ? "https://" : "http://") + localLanIp + ":" + webPort;
     }
 
     public String resolvePublicTcpEndpoint(String upnpExternalIp) {
@@ -234,4 +261,17 @@ public final class NodeConfig {
     public boolean isMaster() { return role == NodeInfo.NodeRole.MASTER; }
     public String getTunnelWebUrl() { return tunnelWebUrl; }
     public String getTunnelTcpEndpoint() { return tunnelTcpEndpoint; }
+    public boolean isTlsEnabled() { return tlsEnabled; }
+    public Path getTlsKeyStorePath() { return tlsKeyStorePath; }
+    public String getTlsKeyStorePassword() { return tlsKeyStorePassword; }
+    public Path getTlsTrustStorePath() { return tlsTrustStorePath; }
+    public String getTlsTrustStorePassword() { return tlsTrustStorePassword; }
+    public javax.net.ssl.SSLContext createTlsServerContext() {
+        return TlsContextFactory.createServerContext(tlsKeyStorePath, tlsKeyStorePassword);
+    }
+    public Socket createTcpClientSocket(String host, int port) throws IOException {
+        return tlsEnabled
+                ? TlsContextFactory.createClientSocket(host, port, tlsTrustStorePath, tlsTrustStorePassword)
+                : new Socket(host, port);
+    }
 }

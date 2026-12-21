@@ -6,6 +6,7 @@ import network.upnp.PortForwardingService;
 import protocol.CloudConstants;
 import repository.CloudItemRepository;
 import repository.DatabaseManager;
+import repository.FirewallRepository;
 import repository.NodeRepository;
 import repository.ShareLinkRepository;
 import repository.UserRepository;
@@ -30,6 +31,7 @@ public class MasterCoordinator implements AutoCloseable {
     private UserRepository userRepository;
     private CloudItemRepository itemRepository;
     private ShareLinkRepository shareLinkRepository;
+    private FirewallRepository firewallRepository;
     private EmbeddedWebServer webServer;
     private ScheduledExecutorService healthMonitorExecutor;
 
@@ -47,8 +49,11 @@ public class MasterCoordinator implements AutoCloseable {
         this.userRepository = new UserRepository(dbManager);
         this.itemRepository = new CloudItemRepository(dbManager);
         this.shareLinkRepository = new ShareLinkRepository(dbManager);
+        this.firewallRepository = new FirewallRepository(dbManager);
 
         this.webServer = new EmbeddedWebServer(config, itemRepository, shareLinkRepository, chunkStorage, upnpService);
+        this.webServer.setUserRepository(userRepository);
+        this.webServer.setFirewallRepository(firewallRepository);
         this.webServer.start();
 
         String pubEndpoint = config.resolvePublicTcpEndpoint(upnpService.getExternalIpAddress());
@@ -125,6 +130,7 @@ public class MasterCoordinator implements AutoCloseable {
     public UserRepository getUserRepository() { return userRepository; }
     public CloudItemRepository getItemRepository() { return itemRepository; }
     public ShareLinkRepository getShareLinkRepository() { return shareLinkRepository; }
+    public FirewallRepository getFirewallRepository() { return firewallRepository; }
 
     @Override
     public void close() {

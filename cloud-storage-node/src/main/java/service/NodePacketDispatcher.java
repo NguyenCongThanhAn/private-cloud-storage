@@ -3,12 +3,14 @@ package service;
 import config.NodeConfig;
 import dto.auth.AuthResponse;
 import dto.auth.LoginRequest;
+import dto.auth.UserProfileResponse;
 import dto.handshake.HandshakeRequest;
 import dto.handshake.HandshakeResponse;
 import dto.node.NodeHeartbeatRequest;
 import dto.sync.ChunkAckPayload;
 import dto.sync.SyncCheckRequest;
 import dto.sync.SyncCheckResponse;
+import crypto.UploadAuthorizationToken;
 import exception.NetworkNodeException;
 import exception.StorageException;
 import model.FileMetadata;
@@ -22,6 +24,7 @@ import protocol.ErrorCode;
 import protocol.binary.BinaryPacketCodec;
 import protocol.binary.BinarySerializer;
 import protocol.binary.PacketType;
+import protocol.binary.PacketSender;
 import repository.NodeRepository;
 import repository.UserRepository;
 import util.NetworkIpUtils;
@@ -30,6 +33,9 @@ import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class NodePacketDispatcher implements PacketDispatcher {
 
@@ -38,6 +44,9 @@ public class NodePacketDispatcher implements PacketDispatcher {
     private final NodeRepository nodeRepository;
     private final UserRepository userRepository;
     private final PortForwardingService upnpService;
+    private final Set<Socket> authenticatedAgentConnections = ConcurrentHashMap.newKeySet();
+    private final Map<Socket, UserProfileResponse> authenticatedUsers = new ConcurrentHashMap<>();
+    private final Map<Socket, String> authenticatedAgentTokenFingerprints = new ConcurrentHashMap<>();
 
     public NodePacketDispatcher(
             NodeConfig config,
@@ -59,19 +68,25 @@ public class NodePacketDispatcher implements PacketDispatcher {
 
         return switch (frame.type()) {
             case HANDSHAKE_REQ ->
-                handleHandshake(frame.payload(), remoteIp);
+                handleHandshake(frame.payload(), remoteIp, clientSocket);
             case NODE_AUTH_REQ ->
                 handleNodeAuth(frame.payload(), remoteIp);
             case AGENT_AUTH_REQ ->
-                handleAgentAuth(frame.payload(), remoteIp);
+                handleAgentAuth(frame.payload(), remoteIp, clientSocket);
             case HEARTBEAT ->
                 handleHeartbeat(frame.payload(), remoteIp);
-            case SYNC_CHECK_REQ ->
-                handleSyncCheck(frame.payload());
-            case CHUNK_UPLOAD ->
-                handleChunkUpload(frame.payload());
-            case CHUNK_DOWNLOAD_REQ ->
-                handleChunkDownload(frame.payload());
+            case SYNC_CHECK_REQ -> {
+                UserProfileResponse user = requireAuthenticatedAgent(clientSocket, true);
+                yield handleSyncCheck(frame.payload(), user, clientSocket);
+            }
+            case CHUNK_UPLOAD -> {
+                UserProfileResponse user = requireAuthenticatedAgent(clientSocket, false);
+                yield handleChunkUpload(frame.payload(), user, clientSocket);
+            }
+            case CHUNK_DOWNLOAD_REQ -> {
+                requireAuthenticatedAgent(clientSocket, true);
+                yield handleChunkDownload(frame.payload(), clientSocket);
+            }
             default ->
                 throw new NetworkNodeException("INVALID_REQUEST", "Gói tin không được hỗ trợ tại endpoint này: " + frame.type());
         };
@@ -80,7 +95,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
     // =========================================================================
     // 1. BẮT TAY XÁC THỰC (HANDSHAKE_REQ -> HANDSHAKE_RES)
     // =========================================================================
-    private BinaryPacketCodec.BinaryFrame handleHandshake(byte[] payload, String remoteIp) {
+    private BinaryPacketCodec.BinaryFrame handleHandshake(byte[] payload, String remoteIp, Socket clientSocket) {
         HandshakeRequest req = BinarySerializer.decodeHandshakeReq(payload);
 
         if (!CloudConstants.PROTOCOL_VERSION.equals(req.protocolVersion())) {
@@ -109,6 +124,22 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 );
                 nodeRepository.upsertNode(updatedNode);
             }
+        }
+        if (req.senderType() == DiscoveryPacket.SenderType.AGENT) {
+            UserProfileResponse profile;
+            if (config.isMaster()) {
+                profile = (userRepository != null) ? userRepository.findByAccessToken(req.authToken()) : null;
+                if (profile == null) {
+                    throw new NetworkNodeException("UNAUTHORIZED", "Agent token không hợp lệ hoặc đã bị thu hồi.");
+                }
+                authenticatedUsers.put(clientSocket, profile);
+            } else if (!verifyAgentTokenWithMaster(req)) {
+                throw new NetworkNodeException("UNAUTHORIZED", "Master không xác nhận được token của Agent.");
+            }
+            authenticatedAgentTokenFingerprints.put(
+                    clientSocket,
+                    UploadAuthorizationToken.fingerprint(req.authToken()));
+            authenticatedAgentConnections.add(clientSocket);
         }
 
         String lanIp = NetworkIpUtils.getLocalLanIp();
@@ -202,7 +233,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
     // =========================================================================
     // 3. XÁC THỰC CLIENT AGENT (AGENT_AUTH_REQ -> AGENT_AUTH_RES)
     // =========================================================================
-    private BinaryPacketCodec.BinaryFrame handleAgentAuth(byte[] payload, String remoteIp) {
+    private BinaryPacketCodec.BinaryFrame handleAgentAuth(byte[] payload, String remoteIp, Socket clientSocket) {
         if (!config.isMaster() || userRepository == null) {
             throw new NetworkNodeException("ACCESS_DENIED", "Agent chỉ có thể xác thực với Master Node.");
         }
@@ -210,9 +241,20 @@ public class NodePacketDispatcher implements PacketDispatcher {
         LoginRequest req = BinarySerializer.decodeLoginReq(payload);
         // Nếu sai thông tin hoặc bị khóa, authenticateAgent sẽ ném CloudException("UNAUTHORIZED", ...)
         AuthResponse authRes = userRepository.authenticateAgent(req, remoteIp);
+        if (!authRes.twoFactorRequired()) {
+            authenticatedAgentConnections.add(clientSocket);
+            authenticatedUsers.put(clientSocket, authRes.profile());
+            authenticatedAgentTokenFingerprints.put(
+                    clientSocket,
+                    UploadAuthorizationToken.fingerprint(authRes.accessToken()));
+        }
 
-        System.out.printf("[Auth] Agent '%s' (Device: %s) đăng nhập thành công từ %s%n",
-                req.username(), req.deviceId(), remoteIp);
+        if (authRes.twoFactorRequired()) {
+            System.out.printf("[Auth] Agent '%s' từ %s cần hoàn thành xác thực 2FA.%n", req.username(), remoteIp);
+        } else {
+            System.out.printf("[Auth] Agent '%s' (Device: %s) đăng nhập thành công từ %s%n",
+                    req.username(), req.deviceId(), remoteIp);
+        }
 
         return new BinaryPacketCodec.BinaryFrame(
                 BinaryPacketCodec.PROTOCOL_VERSION,
@@ -257,17 +299,30 @@ public class NodePacketDispatcher implements PacketDispatcher {
 // 5. ĐIỀU PHỐI ĐỒNG BỘ FILE TỪ AGENT (SYNC_CHECK_REQ -> SYNC_CHECK_RES)
 // =========================================================================
 
-    private BinaryPacketCodec.BinaryFrame handleSyncCheck(byte[] payload) {
+    private BinaryPacketCodec.BinaryFrame handleSyncCheck(
+            byte[] payload,
+            UserProfileResponse user,
+            Socket clientSocket
+    ) {
         if (!config.isMaster() || nodeRepository == null) {
             throw new NetworkNodeException("ACCESS_DENIED", "Yêu cầu SYNC_CHECK phải gửi tới Master Node.");
         }
         SyncCheckRequest req = BinarySerializer.decodeSyncCheckReq(payload);
         FileMetadata meta = req.fileMetadata();
+        if (meta.itemId() != null && !meta.itemId().isBlank()
+                && userRepository.itemExists(meta.itemId())
+                && !userRepository.ownsItem(user.userId(), meta.itemId())) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Không có quyền sửa tệp tin này.");
+        }
         String lanIp = NetworkIpUtils.getLocalLanIp();
         String pubIp = upnpService != null ? upnpService.getExternalIpAddress() : null;
         nodeRepository.upsertNode(config.toCurrentNodeInfo(lanIp, config.resolvePublicTcpEndpoint(pubIp), NodeInfo.NodeStatus.ONLINE));
         NodeInfo targetNode = nodeRepository.findBestAvailableNode(meta.fileSize())
                 .orElseThrow(() -> new StorageException("NODE_STORAGE_FULL", "Toàn bộ cụm lưu trữ đã hết dung lượng trống."));
+        String agentFingerprint = authenticatedAgentTokenFingerprints.get(clientSocket);
+        if (agentFingerprint == null || agentFingerprint.isBlank()) {
+            throw new NetworkNodeException("UNAUTHORIZED", "Phiên Agent không có thông tin xác thực hợp lệ.");
+        }
         String itemId = (meta.itemId() != null && !meta.itemId().isBlank()) ? meta.itemId() : UUID.randomUUID().toString();
         int nextVersion = (req.action() == SyncAction.CREATE) ? 1 : meta.versionNumber() + 1;
         List missingChunks = new ArrayList<>();
@@ -279,7 +334,15 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 itemId,
                 nextVersion,
                 targetNode,
-                missingChunks
+                missingChunks,
+                UploadAuthorizationToken.issue(
+                        config.getClusterSecret(),
+                        user.userId(),
+                        itemId,
+                        nextVersion,
+                        targetNode.nodeId(),
+                        System.currentTimeMillis() + 10 * 60 * 1000L,
+                        agentFingerprint)
         );
         System.out.printf("[Sync] Điều phối file '%s' (%d bytes) -> Lưu tại Node '%s' (%s:%d)%n",
                 meta.itemName(), meta.fileSize(), targetNode.nodeName(), targetNode.lanIpAddress(), targetNode.port());
@@ -294,8 +357,23 @@ public class NodePacketDispatcher implements PacketDispatcher {
 // 6. NHẬN & GHI MẢNH DỮ LIỆU XUỐNG Ổ ĐĨA (CHUNK_UPLOAD -> CHUNK_ACK)
 // =========================================================================
 
-    private BinaryPacketCodec.BinaryFrame handleChunkUpload(byte[] payload) {
+    private BinaryPacketCodec.BinaryFrame handleChunkUpload(
+            byte[] payload,
+            UserProfileResponse user,
+            Socket clientSocket
+    ) {
         BinarySerializer.ChunkPacketPayload chunkPacket = BinarySerializer.decodeChunkUpload(payload);
+        if (!UploadAuthorizationToken.isValid(
+                chunkPacket.uploadAuthorization(),
+                config.getClusterSecret(),
+                user != null ? user.userId() : null,
+                chunkPacket.itemId(),
+                chunkPacket.versionNumber(),
+                config.getNodeId(),
+                authenticatedAgentTokenFingerprints.get(clientSocket),
+                System.currentTimeMillis())) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Yêu cầu tải lên không có quyền hợp lệ hoặc đã hết hạn.");
+        }
         ChunkAckPayload ack;
         try {
             chunkStorageService.saveIncomingChunk(chunkPacket);
@@ -319,15 +397,20 @@ public class NodePacketDispatcher implements PacketDispatcher {
 // 7. ĐỌC MẢNH DỮ LIỆU TRẢ VỀ (CHUNK_DOWNLOAD_REQ -> CHUNK_DOWNLOAD_RES)
 // =========================================================================
 
-    private BinaryPacketCodec.BinaryFrame handleChunkDownload(byte[] payload) {
+    private BinaryPacketCodec.BinaryFrame handleChunkDownload(byte[] payload, Socket clientSocket) {
 // Dùng chung định dạng ChunkPacketPayload của BinarySerializer (chunkData rỗng ở phía Request)
         BinarySerializer.ChunkPacketPayload req = BinarySerializer.decodeChunkUpload(payload);
+        UserProfileResponse user = authenticatedUsers.get(clientSocket);
+        if (user == null || !userRepository.ownsItem(user.userId(), req.itemId())) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Không thể xác minh quyền sở hữu tệp trên Storage Node này.");
+        }
         byte[] chunkData = chunkStorageService.readChunk(req.itemId(), req.versionNumber(), req.metadata());
         BinarySerializer.ChunkPacketPayload resPayload = new BinarySerializer.ChunkPacketPayload(
                 req.itemId(),
                 req.versionNumber(),
                 req.metadata(),
-                chunkData
+                chunkData,
+                null
         );
         return new BinaryPacketCodec.BinaryFrame(
                 BinaryPacketCodec.PROTOCOL_VERSION,
@@ -335,6 +418,43 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 PacketType.CHUNK_DOWNLOAD_RES,
                 BinarySerializer.encodeChunkUpload(resPayload)
         );
+    }
+
+    private UserProfileResponse requireAuthenticatedAgent(Socket clientSocket, boolean masterOnly) {
+        if (!authenticatedAgentConnections.contains(clientSocket)) {
+            throw new NetworkNodeException("UNAUTHORIZED", "Cần xác thực Agent trước khi truy cập dữ liệu.");
+        }
+        UserProfileResponse user = authenticatedUsers.get(clientSocket);
+        if (masterOnly && authenticatedUsers.get(clientSocket) == null) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Thao tác này chỉ được xử lý bởi Master đã xác thực Agent.");
+        }
+        return user;
+    }
+
+    private boolean verifyAgentTokenWithMaster(HandshakeRequest agentHandshake) {
+        String masterHost = config.getMasterHost();
+        if (masterHost == null || masterHost.isBlank()) {
+            return false;
+        }
+        try (Socket socket = config.createTcpClientSocket(masterHost, config.getMasterTcpPort());
+             var out = socket.getOutputStream();
+             var in = socket.getInputStream()) {
+            socket.setSoTimeout(10_000);
+            PacketSender.sendHandshakeReq(out, agentHandshake);
+            BinaryPacketCodec.BinaryFrame response = BinaryPacketCodec.readFrame(in);
+            return response.type() == PacketType.HANDSHAKE_RES
+                    && BinarySerializer.decodeHandshakeRes(response.payload()).accepted();
+        } catch (Exception e) {
+            System.err.println("[Auth] Không thể xác minh Agent với Master: " + e.getMessage());
+            return false;
+        }
+    }
+
+    @Override
+    public void connectionClosed(Socket clientSocket) {
+        authenticatedAgentConnections.remove(clientSocket);
+        authenticatedUsers.remove(clientSocket);
+        authenticatedAgentTokenFingerprints.remove(clientSocket);
     }
 
     private ErrorCode mapStorageError(String code) {

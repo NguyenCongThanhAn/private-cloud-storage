@@ -1,11 +1,13 @@
 package config;
 
 import protocol.CloudConstants;
+import util.TlsContextFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -24,6 +26,9 @@ public final class AgentConfig {
     private String authToken;
     private boolean encryptionEnabled;
     private boolean setupCompleted;
+    private boolean tlsEnabled;
+    private Path tlsTrustStorePath;
+    private String tlsTrustStorePassword;
 
     private AgentConfig(Properties props, Path appDir) {
         this.appDir = appDir;
@@ -36,6 +41,10 @@ public final class AgentConfig {
         this.authToken = props.getProperty("agent.auth.token", "").trim();
         this.encryptionEnabled = Boolean.parseBoolean(props.getProperty("agent.encryption.enabled", "false"));
         this.setupCompleted = Boolean.parseBoolean(props.getProperty("agent.setup.completed", "false"));
+        this.tlsEnabled = Boolean.parseBoolean(props.getProperty("tls.enabled", "false"));
+        String trustStorePath = props.getProperty("tls.truststore.path", "").trim();
+        this.tlsTrustStorePath = trustStorePath.isEmpty() ? null : Paths.get(trustStorePath).toAbsolutePath().normalize();
+        this.tlsTrustStorePassword = props.getProperty("tls.truststore.password", "");
     }
 
     /**
@@ -63,6 +72,9 @@ public final class AgentConfig {
                 props.setProperty("agent.auth.token", "");
                 props.setProperty("agent.encryption.enabled", "false");
                 props.setProperty("agent.setup.completed", "false");
+                props.setProperty("tls.enabled", "false");
+                props.setProperty("tls.truststore.path", "");
+                props.setProperty("tls.truststore.password", "");
 
                 try (OutputStream os = Files.newOutputStream(configFile)) {
                     props.store(os, "Private Cloud Desktop Agent Configuration");
@@ -175,5 +187,14 @@ public final class AgentConfig {
 
     public int getUdpDiscoveryPort() {
         return CloudConstants.LAN_DISCOVERY_PORT;
+    }
+
+    public boolean isTlsEnabled() { return tlsEnabled; }
+    public Path getTlsTrustStorePath() { return tlsTrustStorePath; }
+    public String getTlsTrustStorePassword() { return tlsTrustStorePassword; }
+    public Socket createTcpClientSocket(String host, int port) throws IOException {
+        return tlsEnabled
+                ? TlsContextFactory.createClientSocket(host, port, tlsTrustStorePath, tlsTrustStorePassword)
+                : new Socket(host, port);
     }
 }

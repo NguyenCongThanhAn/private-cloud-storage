@@ -152,6 +152,7 @@ public class DatabaseManager implements AutoCloseable {
                 stmt.execute(sql);
             }
             seedDefaultAdmin(conn);
+            rotateLegacyDefaultAdminPassword(conn);
             System.out.println("[Database] Đã khởi tạo SQLite Schema thành công.");
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi khởi tạo SQLite Database", e);
@@ -162,8 +163,9 @@ public class DatabaseManager implements AutoCloseable {
         try (Statement check = conn.createStatement();
              ResultSet rs = check.executeQuery("SELECT COUNT(*) FROM users")) {
             if (rs.next() && rs.getInt(1) == 0) {
+                String initialPassword = HashUtils.generateShareToken(24);
                 String salt = HashUtils.generateSalt(16);
-                String passHash = HashUtils.sha256("admin123" + salt);
+                String passHash = HashUtils.sha256(initialPassword + salt);
 
                 String insertSql = """
                         INSERT INTO users (id, username, email, password_hash, password_salt, role, account_tier, storage_quota, used_storage, created_at)
@@ -182,9 +184,40 @@ public class DatabaseManager implements AutoCloseable {
                     ps.setLong(10, System.currentTimeMillis());
                     ps.executeUpdate();
                 }
-                System.out.println("[Database] Đã tạo tài khoản mặc định: admin / admin123");
+                System.out.println("[Database] Tài khoản quản trị ban đầu: admin / " + initialPassword
+                        + " (lưu mật khẩu an toàn; mật khẩu này chỉ được hiển thị một lần)");
             }
         }
+    }
+
+    private void rotateLegacyDefaultAdminPassword(Connection conn) throws SQLException {
+        String selectSql = "SELECT id, password_hash, password_salt FROM users WHERE username = 'admin'";
+        String userId;
+        String passwordHash;
+        String salt;
+        try (Statement statement = conn.createStatement();
+             ResultSet rs = statement.executeQuery(selectSql)) {
+            if (!rs.next()) {
+                return;
+            }
+            userId = rs.getString("id");
+            salt = rs.getString("password_salt");
+            passwordHash = rs.getString("password_hash");
+        }
+        if (!HashUtils.sha256("admin123" + salt).equals(passwordHash)) {
+            return;
+        }
+        String newPassword = HashUtils.generateShareToken(24);
+        String newSalt = HashUtils.generateSalt(16);
+        try (PreparedStatement update = conn.prepareStatement(
+                "UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?")) {
+            update.setString(1, HashUtils.sha256(newPassword + newSalt));
+            update.setString(2, newSalt);
+            update.setString(3, userId);
+            update.executeUpdate();
+        }
+        System.out.println("[Security] Đã thay mật khẩu admin mặc định cũ bằng mật khẩu ngẫu nhiên: admin / "
+                + newPassword + " (lưu mật khẩu an toàn; mật khẩu này chỉ được hiển thị một lần)");
     }
 
     @Override

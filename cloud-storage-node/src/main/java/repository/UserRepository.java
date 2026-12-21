@@ -1,9 +1,11 @@
 package repository;
 
 import crypto.HashUtils;
+import crypto.TotpUtils;
 import dto.auth.AuthResponse;
 import dto.auth.LoginRequest;
 import dto.auth.UserProfileResponse;
+import dto.auth.TwoFactorSetupResponse;
 import exception.NetworkNodeException;
 import model.AccountTier;
 import model.UserRole;
@@ -84,6 +86,15 @@ public class UserRepository {
                         twoFactorEnabled
                 );
 
+                if (twoFactorEnabled) {
+                    if (req.twoFactorCode() == null || req.twoFactorCode().isBlank()) {
+                        return new AuthResponse(null, null, true, profile);
+                    }
+                    if (!TotpUtils.verifyCode(rs.getString("two_factor_secret"), req.twoFactorCode(), System.currentTimeMillis())) {
+                        throw new NetworkNodeException("INVALID_2FA_CODE", "Mã xác thực 2 bước không chính xác.");
+                    }
+                }
+
                 // Sinh token gắn với userId + deviceId
                 String accessToken = HashUtils.sha256(userId + ":" + req.deviceId() + ":" + UUID.randomUUID());
                 String refreshToken = HashUtils.sha256("REF:" + req.deviceId() + ":" + UUID.randomUUID());
@@ -95,6 +106,149 @@ public class UserRepository {
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi truy vấn xác thực Agent", e);
         }
+    }
+
+    public UserProfileResponse findByAccessToken(String accessToken) {
+        if (accessToken == null || accessToken.isBlank()) {
+            return null;
+        }
+        String sql = """
+                SELECT u.* FROM users u
+                JOIN user_devices d ON d.user_id = u.id
+                WHERE d.access_token = ?
+                """;
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, accessToken);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                UserProfileResponse profile = mapUserProfile(rs);
+                try (PreparedStatement touch = conn.prepareStatement(
+                        "UPDATE user_devices SET last_active = ? WHERE access_token = ?")) {
+                    touch.setLong(1, System.currentTimeMillis());
+                    touch.setString(2, accessToken);
+                    touch.executeUpdate();
+                }
+                return profile;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi xác minh token truy cập", e);
+        }
+    }
+
+    public boolean ownsItem(String userId, String itemId) {
+        String sql = "SELECT 1 FROM cloud_items WHERE id = ? AND owner_id = ? AND is_deleted = 0";
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, itemId);
+            ps.setString(2, userId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi xác minh quyền sở hữu tệp", e);
+        }
+    }
+
+    public boolean itemExists(String itemId) {
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT 1 FROM cloud_items WHERE id = ? AND is_deleted = 0")) {
+            ps.setString(1, itemId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi kiểm tra tệp", e);
+        }
+    }
+
+    public TwoFactorSetupResponse startTwoFactorSetup(String userId) {
+        String secret = TotpUtils.generateSecret();
+        String sql = "UPDATE users SET two_factor_secret = ? WHERE id = ? AND two_factor_enabled = 0";
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, secret);
+            ps.setString(2, userId);
+            if (ps.executeUpdate() == 0) {
+                throw new NetworkNodeException("ACCESS_DENIED", "Không tìm thấy tài khoản hoặc 2FA đã được bật.");
+            }
+            String username = findUsername(conn, userId);
+            String label = java.net.URLEncoder.encode("Private Cloud:" + username, java.nio.charset.StandardCharsets.UTF_8);
+            String issuer = java.net.URLEncoder.encode("Private Cloud", java.nio.charset.StandardCharsets.UTF_8);
+            return new TwoFactorSetupResponse(secret,
+                    "otpauth://totp/" + label + "?secret=" + secret + "&issuer=" + issuer + "&digits=6&period=30");
+        } catch (SQLException e) {
+            throw new RuntimeException("Không thể khởi tạo cấu hình 2FA", e);
+        }
+    }
+
+    public void confirmTwoFactorSetup(String userId, String code) {
+        String secret = getTwoFactorSecret(userId);
+        if (secret == null || !TotpUtils.verifyCode(secret, code, System.currentTimeMillis())) {
+            throw new NetworkNodeException("INVALID_2FA_CODE", "Mã OTP không hợp lệ; 2FA chưa được bật.");
+        }
+        updateTwoFactorEnabled(userId, true);
+    }
+
+    public void disableTwoFactor(String userId, String code) {
+        String secret = getTwoFactorSecret(userId);
+        if (secret == null || !TotpUtils.verifyCode(secret, code, System.currentTimeMillis())) {
+            throw new NetworkNodeException("INVALID_2FA_CODE", "Mã OTP không hợp lệ; 2FA chưa được tắt.");
+        }
+        updateTwoFactorEnabled(userId, false);
+    }
+
+    private String getTwoFactorSecret(String userId) {
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement("SELECT two_factor_secret FROM users WHERE id = ?")) {
+            ps.setString(1, userId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Không thể đọc cấu hình 2FA", e);
+        }
+    }
+
+    private void updateTwoFactorEnabled(String userId, boolean enabled) {
+        String sql = enabled
+                ? "UPDATE users SET two_factor_enabled = 1 WHERE id = ?"
+                : "UPDATE users SET two_factor_enabled = 0, two_factor_secret = NULL WHERE id = ?";
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, userId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Không thể cập nhật cấu hình 2FA", e);
+        }
+    }
+
+    private String findUsername(Connection conn, String userId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT username FROM users WHERE id = ?")) {
+            ps.setString(1, userId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    throw new NetworkNodeException("USER_NOT_FOUND", "Không tìm thấy tài khoản.");
+                }
+                return rs.getString(1);
+            }
+        }
+    }
+
+    private UserProfileResponse mapUserProfile(ResultSet rs) throws SQLException {
+        return new UserProfileResponse(
+                rs.getString("id"),
+                rs.getString("username"),
+                rs.getString("email"),
+                UserRole.valueOf(rs.getString("role")),
+                AccountTier.valueOf(rs.getString("account_tier")),
+                rs.getLong("storage_quota"),
+                rs.getLong("used_storage"),
+                rs.getInt("two_factor_enabled") == 1
+        );
     }
 
     private void upsertDeviceSession(Connection conn, String deviceId, String userId, String deviceName,

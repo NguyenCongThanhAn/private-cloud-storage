@@ -23,7 +23,7 @@ public class NodeSetupDialog extends JDialog {
     }
 
     private final Color navy = new Color(25, 45, 75);
-    private final Color blue = new Color(45, 115, 220);
+    private final Color blue = new Color(45, 115, 100);
     private final Color lightBg = new Color(245, 247, 250);
     private final Color successGreen = new Color(40, 167, 69);
 
@@ -125,9 +125,10 @@ public class NodeSetupDialog extends JDialog {
         rescanButton.setForeground(Color.WHITE);
         rescanButton.setBackground(blue);
         rescanButton.setFocusPainted(false);
+        rescanButton.setOpaque(true);
 
         scanStatusLabel = new JLabel("Sẵn sàng quét...");
-        scanStatusLabel.setFont(new Font("Segoe UI", Font.ITALIC, 12));
+        scanStatusLabel.setFont(new Font("Segoe UI ", Font.ITALIC, 12));
 
         scanTopBar.add(rescanButton, BorderLayout.WEST);
         scanTopBar.add(scanStatusLabel, BorderLayout.EAST);
@@ -202,7 +203,7 @@ public class NodeSetupDialog extends JDialog {
 
         masterEndpointField = new JTextField(initialMasterEp);
         adminUserField = new JTextField("admin");
-        adminPassField = new JPasswordField("admin123");
+        adminPassField = new JPasswordField();
 
         slaveAuthPanel.add(new JLabel("Master (IP:Port):"));
         slaveAuthPanel.add(masterEndpointField);
@@ -220,7 +221,7 @@ public class NodeSetupDialog extends JDialog {
         JPanel bottomPanel = new JPanel(new BorderLayout());
         bottomPanel.setBackground(Color.WHITE);
 
-        JLabel hintLabel = new JLabel("Tài khoản quản trị mặc định của Master mới: admin / admin123");
+        JLabel hintLabel = new JLabel("Mật khẩu admin ban đầu được tạo ngẫu nhiên và in một lần trong console Master.");
         hintLabel.setFont(new Font("Segoe UI", Font.ITALIC, 11));
         hintLabel.setForeground(Color.GRAY);
 
