@@ -2,6 +2,43 @@
 
 Self-hosted private cloud storage with a Master/Slave storage-node cluster and a desktop sync agent.
 
+## Running the Application
+
+### Prerequisites
+
+- **Java Development Kit (JDK) 22** or newer installed on the host machine.
+- On Windows, double-clicking a `.jar` file requires associating `.jar` with **`OpenJDK Platform binary`** (`javaw.exe`).
+
+### Starting a Storage Node (Master / Slave)
+
+1. **Standard GUI launch (Automatic Firewall setup):**
+   - Double-click `cloud-storage-node-1.0-SNAPSHOT.jar` (or run `javaw -jar cloud-storage-node-1.0-SNAPSHOT.jar`).
+   - On Windows, the application automatically prompts for **Administrator (UAC)** privileges, opens the required inbound Windows Defender Firewall rules for the configured role (`MASTER`: TCP `8080`, TCP `9000`, UDP `8888`; `SLAVE`: TCP `9000`, UDP `8888`), and removes those rules automatically when the application exits.
+   - On first launch (when `cloud-node-data/node.properties` does not exist), a setup wizard opens to configure the node role (`MASTER` or `SLAVE`), ports, and storage directory.
+
+2. **First-time Master initialization (Viewing the initial `admin` password):**
+   - Because `javaw.exe` runs without a console window, start the Master from an **Administrator Command Prompt** on the very first run to view the generated `admin` password:
+     ```powershell
+     cd C:\(\path\to\folder\)
+     chcp 65001
+     java -jar cloud-storage-node-1.0-SNAPSHOT.jar
+     ```
+   - Copy and save the printed `admin` password before closing the terminal. Subsequent launches can be started by double-clicking the `.jar` file directly.
+
+3. **Headless mode (Server / CLI only):**
+   - To run a Storage Node without the Swing desktop dashboard:
+     ```powershell
+     java -jar cloud-storage-node-1.0-SNAPSHOT.jar --headless
+     ```
+
+### Starting the Desktop Sync Agent
+
+1. Double-click `cloud-sync-agent-1.0-SNAPSHOT.jar`, or launch it via terminal:
+   ```powershell
+   java -jar cloud-sync-agent-1.0-SNAPSHOT.jar
+   ```
+2. Sign in using your Master server address (or discover it automatically on the same LAN) and your user account credentials. The Sync Agent connects outbound only and does not require Administrator privileges or inbound firewall rules.
+
 ## Security configuration
 
 On a new Master database, the initial `admin` password is generated randomly and printed once in the Master console. Save it securely before linking Slave nodes or logging into the Web API; the application does not retain a recoverable copy.

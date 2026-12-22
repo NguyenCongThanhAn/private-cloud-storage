@@ -99,10 +99,10 @@ public class MasterPanel extends JPanel {
         JTabbedPane tabs = new JTabbedPane();
         tabs.setFont(new Font("Segoe UI", Font.BOLD, 13));
 
-        tabs.addTab("🖥 Cụm Storage Nodes", createNodesTab());
-        tabs.addTab("🛡 Tường lửa IP", createFirewallTab());
-        tabs.addTab("👥 Quản lý Tài khoản & Quota", createUsersTab());
-        tabs.addTab("📜 Nhật ký hệ thống", createLogsTab());
+        addEmojiTab(tabs, "🖥 Cụm Storage Nodes", createNodesTab());
+        addEmojiTab(tabs, "🛡 Tường lửa IP", createFirewallTab());
+        addEmojiTab(tabs, "👥 Quản lý Tài khoản & Quota", createUsersTab());
+        addEmojiTab(tabs, "📜 Nhật ký hệ thống", createLogsTab());
 
         return tabs;
     }
@@ -204,7 +204,9 @@ public class MasterPanel extends JPanel {
         blockBtn.addActionListener(e -> {
             String ip = JOptionPane.showInputDialog(this, "Địa chỉ IP cần chặn:", "Chặn IP",
                     JOptionPane.QUESTION_MESSAGE);
-            if (ip == null || ip.isBlank()) return;
+            if (ip == null || ip.isBlank()) {
+                return;
+            }
             String reason = JOptionPane.showInputDialog(this, "Lý do (không bắt buộc):", "Chặn IP",
                     JOptionPane.QUESTION_MESSAGE);
             try {
@@ -385,7 +387,17 @@ public class MasterPanel extends JPanel {
     }
 
     private JButton styledButton(String text, Color bg) {
-        JButton btn = new JButton(text);
+
+        String displayText = text;
+        int spaceIdx = text.indexOf(' ');
+        if (spaceIdx > 0 && text.codePointAt(0) > 0x2000) {
+            String icon = text.substring(0, spaceIdx);
+            String label = text.substring(spaceIdx + 1);
+            displayText = "<html><span style='font-family:\"Segoe UI Emoji\";'>" + icon + "</span> "
+                    + "<span style='font-family:\"Segoe UI\";'>" + label + "</span></html>";
+        }
+
+        JButton btn = new JButton(displayText);
         btn.setFont(new Font("Segoe UI", Font.BOLD, 12));
         btn.setForeground(Color.WHITE);
         btn.setBackground(bg);
@@ -393,6 +405,18 @@ public class MasterPanel extends JPanel {
         btn.setBorder(new EmptyBorder(7, 12, 7, 12));
         btn.setCursor(new Cursor(Cursor.HAND_CURSOR));
         return btn;
+    }
+
+    private void addEmojiTab(JTabbedPane tabs, String title, Component component) {
+        String displayTitle = title;
+        int spaceIdx = title.indexOf(' ');
+        if (spaceIdx > 0 && title.codePointAt(0) > 0x2000) {
+            String icon = title.substring(0, spaceIdx);
+            String label = title.substring(spaceIdx + 1);
+            displayTitle = "<html><span style='font-family:\"Segoe UI Emoji\";'>" + icon + "</span> "
+                    + "<span style='font-family:\"Segoe UI\";'>" + label + "</span></html>";
+        }
+        tabs.addTab(displayTitle, component);
     }
 
     public void refreshAll() {
@@ -443,8 +467,8 @@ public class MasterPanel extends JPanel {
             }
         }
         if (engine.getMasterCoordinator().getFirewallRepository() != null) {
-            List<FirewallRepository.FirewallRule> rules =
-                    engine.getMasterCoordinator().getFirewallRepository().findBlockedIps();
+            List<FirewallRepository.FirewallRule> rules
+                    = engine.getMasterCoordinator().getFirewallRepository().findBlockedIps();
             firewallTableModel.setRowCount(0);
             SimpleDateFormat firewallDateFormat = new SimpleDateFormat("HH:mm:ss dd/MM/yyyy");
             for (FirewallRepository.FirewallRule rule : rules) {

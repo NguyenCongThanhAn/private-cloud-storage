@@ -46,7 +46,8 @@ public class AgentConfigDialog extends JDialog {
 
         JLabel iconLabel = new JLabel("☁️");
         iconLabel.setFont(new Font("Segoe UI Emoji", Font.PLAIN, 28));
-
+        iconLabel.setForeground(Color.WHITE);
+        
         JPanel titleBox = new JPanel();
         titleBox.setLayout(new BoxLayout(titleBox, BoxLayout.Y_AXIS));
         titleBox.setOpaque(false);

@@ -96,7 +96,7 @@ public class ServerDashboardFrame extends JFrame {
 
         JLabel icon = new JLabel(config.isMaster() ? "🗄" : "💾");
         icon.setFont(new Font("Segoe UI Emoji", Font.PLAIN, 28));
-
+        icon.setForeground(Color.WHITE);
         JPanel titleGroup = new JPanel();
         titleGroup.setLayout(new BoxLayout(titleGroup, BoxLayout.Y_AXIS));
         titleGroup.setOpaque(false);
