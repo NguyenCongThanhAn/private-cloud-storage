@@ -192,6 +192,40 @@ class BinaryProtocolEndToEndTest {
                     authRes.profile().userId(), "/Moved/test.txt").isEmpty());
             assertEquals(syncRes.itemId(), itemRepository.findItemByOwnerAndRelativePath(
                     authRes.profile().userId(), "/MovedAgain/test.txt").orElseThrow().itemId());
+
+            FileMetadata folderMetadata = FileMetadata.forDirectory(
+                    null, null, "/New Folder", "New Folder", System.currentTimeMillis());
+            PacketSender.sendSyncCheckReq(out, new SyncCheckRequest(
+                    "dev-e2e-01", SyncAction.CREATE, null, null, folderMetadata));
+            SyncCheckResponse folderCreateResponse = BinarySerializer.decodeSyncCheckRes(
+                    BinaryPacketCodec.readFrame(in).payload());
+            assertEquals(SyncAction.NO_ACTION, folderCreateResponse.requiredAction());
+            String folderId = itemRepository.findItemByOwnerAndRelativePath(
+                    authRes.profile().userId(), "/New Folder").orElseThrow().itemId();
+
+            FileMetadata childFolderMetadata = FileMetadata.forDirectory(
+                    null, null, "/New Folder/Child", "Child", System.currentTimeMillis());
+            PacketSender.sendSyncCheckReq(out, new SyncCheckRequest(
+                    "dev-e2e-01", SyncAction.CREATE, null, null, childFolderMetadata));
+            BinaryPacketCodec.readFrame(in);
+
+            FileMetadata renamedFolderMetadata = FileMetadata.forDirectory(
+                    null, null, "/new", "new", System.currentTimeMillis());
+            PacketSender.sendSyncCheckReq(out, new SyncCheckRequest(
+                    "dev-e2e-01", SyncAction.RENAME_OR_MOVE, "/New Folder", null, renamedFolderMetadata));
+            BinaryPacketCodec.BinaryFrame folderMoveFrame = BinaryPacketCodec.readFrame(in);
+            assertEquals(PacketType.SYNC_CHECK_RES, folderMoveFrame.type());
+            SyncCheckResponse folderMoveResponse = BinarySerializer.decodeSyncCheckRes(folderMoveFrame.payload());
+            assertEquals(SyncAction.NO_ACTION, folderMoveResponse.requiredAction());
+            assertEquals(folderId, folderMoveResponse.itemId());
+            assertTrue(itemRepository.findItemByOwnerAndRelativePath(
+                    authRes.profile().userId(), "/New Folder").isEmpty());
+            assertEquals(folderId, itemRepository.findItemByOwnerAndRelativePath(
+                    authRes.profile().userId(), "/new").orElseThrow().itemId());
+            assertTrue(itemRepository.findItemByOwnerAndRelativePath(
+                    authRes.profile().userId(), "/New Folder/Child").isEmpty());
+            assertTrue(itemRepository.findItemByOwnerAndRelativePath(
+                    authRes.profile().userId(), "/new/Child").isPresent());
         }
     }
 }

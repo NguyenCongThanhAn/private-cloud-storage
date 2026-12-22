@@ -1,10 +1,14 @@
 package network;
 
 import config.AgentConfig;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import dto.auth.AuthResponse;
 import dto.auth.LoginRequest;
 import dto.handshake.HandshakeRequest;
 import dto.handshake.HandshakeResponse;
+import dto.sync.SyncChange;
+import dto.sync.SyncChangePage;
 import dto.sync.ChunkAckPayload;
 import dto.sync.SyncCheckRequest;
 import dto.sync.SyncCheckResponse;
@@ -22,6 +26,8 @@ import protocol.binary.BinarySerializer;
 import protocol.binary.PacketSender;
 import protocol.binary.PacketType;
 import util.FileChunker;
+import util.PathUtils;
+import util.TlsContextFactory;
 
 import javax.swing.JOptionPane;
 import java.io.IOException;
@@ -34,13 +40,28 @@ import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.LinkOption;
+import java.util.Locale;
+import java.util.Map;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 
 public class AgentNetworkClient {
 
@@ -54,9 +75,17 @@ public class AgentNetworkClient {
 
     private final AgentConfig config;
     private volatile HostPort resolvedMaster;
+    private final ObjectMapper httpMapper = new ObjectMapper();
+    private final service.AgentSyncState syncState;
+    private volatile Consumer<Path> cloudChangeListener = path -> {};
 
     public AgentNetworkClient(AgentConfig config) {
         this.config = config;
+        this.syncState = new service.AgentSyncState(config.getAppDir());
+    }
+
+    public void setCloudChangeListener(Consumer<Path> listener) {
+        this.cloudChangeListener = listener == null ? path -> {} : listener;
     }
 
     /**
@@ -257,7 +286,7 @@ public class AgentNetworkClient {
 
     public void syncFileToCloud(Path localFilePath, SyncAction action, String oldRelativePath) {
         if (action == SyncAction.DELETE) {
-            System.out.println("[Sync] Bỏ qua sự kiện xóa cục bộ (chưa đồng bộ thao tác xóa lên Cloud): " + localFilePath);
+            deleteSyncedItemByPath(localFilePath);
             return;
         }
         if (!Files.exists(localFilePath)) {
@@ -276,8 +305,33 @@ public class AgentNetworkClient {
             }
             throw e;
         }
+        String trackedPath = action == SyncAction.RENAME_OR_MOVE && oldRelativePath != null
+                ? oldRelativePath : metadata.relativePath();
+        service.AgentSyncState.Entry tracked = syncState.find(trackedPath);
+        if (tracked != null && !metadata.directory()) {
+            metadata = new FileMetadata(
+                    tracked.itemId(), metadata.parentId(), metadata.relativePath(), metadata.itemName(),
+                    metadata.mimeType(), false, tracked.versionNumber(), metadata.fileSize(),
+                    metadata.fileHash(), metadata.lastModified(), false, metadata.chunks());
+        }
         SyncCheckResponse syncPlan = requestSyncPlanFromMaster(master, metadata, action, oldRelativePath);
+        if (syncPlan.requiredAction() == SyncAction.CONFLICT) {
+            try {
+                createConflictCopy(localFilePath, cloudChangeListener);
+            } catch (IOException e) {
+                throw new NetworkNodeException("SYNC_CONFLICT_FAILED", "Không thể tạo bản sao xung đột.", e);
+            }
+            FileMetadata cloudItem = fetchSyncedItem(syncPlan.itemId());
+            applyCloudChange(new SyncChange(0, "UPSERT", cloudItem), cloudChangeListener);
+            pullCloudChanges(config.getSyncCursor(), cloudChangeListener);
+            return;
+        }
         if (syncPlan.requiredAction() == SyncAction.NO_ACTION) {
+            if (action == SyncAction.RENAME_OR_MOVE && oldRelativePath != null) {
+                syncState.movePathPrefix(oldRelativePath, metadata.relativePath());
+            }
+            syncState.record(metadata.relativePath(), syncPlan.itemId(), metadata.fileHash(),
+                    syncPlan.targetVersion(), metadata.directory());
             System.out.println(action == SyncAction.RENAME_OR_MOVE
                     ? "[Sync] Đã cập nhật vị trí tệp trên Cloud: " + metadata.relativePath()
                     : "[Sync] Tệp tin đã đồng bộ sẵn (trùng Hash): " + metadata.relativePath());
@@ -307,6 +361,340 @@ public class AgentNetworkClient {
                     syncPlan.uploadAuthorization(),
                     committedMetadata
             ));
+            syncState.record(committedMetadata.relativePath(), committedMetadata.itemId(),
+                    committedMetadata.fileHash(), committedMetadata.versionNumber(), committedMetadata.directory());
+        }
+    }
+
+    public Set<String> pullCloudChanges(long cursor, Consumer<Path> beforeLocalChange) {
+        Set<String> cloudPaths = new HashSet<>();
+        long nextCursor = cursor;
+        while (true) {
+            SyncChangePage page = fetchSyncChanges(nextCursor);
+            if (page.changes().isEmpty()) break;
+            for (SyncChange change : page.changes()) {
+                String relativePath = change.metadata().relativePath();
+                cloudPaths.add(pathKey(relativePath));
+                applyCloudChange(change, beforeLocalChange);
+            }
+            if (page.nextCursor() <= nextCursor) {
+                throw new NetworkNodeException("SYNC_CURSOR_ERROR", "Cursor đồng bộ Cloud không tiến về phía trước.");
+            }
+            nextCursor = page.nextCursor();
+            config.saveSyncCursor(nextCursor);
+        }
+        return cloudPaths;
+    }
+
+    public void reconcileLocalFiles() {
+        Path root = config.getSyncDirectory();
+        Map<String, Path> localPaths = new java.util.LinkedHashMap<>();
+        try (var walk = Files.walk(root)) {
+            for (Path path : walk.filter(candidate -> !candidate.equals(root))
+                    .filter(candidate -> !Files.isSymbolicLink(candidate))
+                    .filter(candidate -> !isIgnoredPath(root.relativize(candidate)))
+                    .toList()) {
+                String relativePath = PathUtils.toRelativePath(root, path);
+                localPaths.put(pathKey(relativePath), path);
+            }
+        } catch (IOException e) {
+            throw new NetworkNodeException("LOCAL_SCAN_FAILED", "Không thể quét thư mục đồng bộ cục bộ.", e);
+        }
+
+        for (service.AgentSyncState.Entry entry : syncState.entries()) {
+            String key = pathKey(entry.relativePath());
+            Path localPath = localPaths.get(key);
+            if (localPath == null) {
+                deleteSyncedItemByPath(PathUtils.resolveSafePath(root, entry.relativePath()));
+                continue;
+            }
+            boolean directory = Files.isDirectory(localPath, LinkOption.NOFOLLOW_LINKS);
+            if (directory != entry.directory()) {
+                throw new NetworkNodeException("SYNC_TYPE_CONFLICT",
+                        "Kiểu mục cục bộ khác với Cloud tại " + entry.relativePath());
+            }
+            if (!directory && entry.fileHash() != null
+                    && !entry.fileHash().equalsIgnoreCase(hashLocalFile(localPath))) {
+                syncFileToCloud(localPath, SyncAction.UPDATE);
+            }
+        }
+
+        List<Path> untracked = localPaths.entrySet().stream()
+                .map(Map.Entry::getValue)
+                .sorted(java.util.Comparator.comparingInt(Path::getNameCount))
+                .toList();
+        for (Path path : untracked) {
+            String relativePath = PathUtils.toRelativePath(root, path);
+            if (!syncState.contains(relativePath)) {
+                syncFileToCloud(path, SyncAction.CREATE);
+            }
+        }
+    }
+
+    private SyncChangePage fetchSyncChanges(long cursor) {
+        HttpRequest request = HttpRequest.newBuilder(webUri("/api/v1/sync/changes?after=" + cursor))
+                .timeout(Duration.ofSeconds(30))
+                .header("Authorization", "Bearer " + config.getAuthToken())
+                .GET()
+                .build();
+        try {
+            HttpResponse<String> response = newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+            JsonNode body = httpMapper.readTree(response.body());
+            if (response.statusCode() < 200 || response.statusCode() >= 300 || !body.path("success").asBoolean()) {
+                throw new NetworkNodeException("SYNC_PULL_FAILED",
+                        body.path("message").asText("Không thể lấy thay đổi đồng bộ từ Cloud."));
+            }
+            return httpMapper.treeToValue(body.path("data"), SyncChangePage.class);
+        } catch (IOException e) {
+            throw new NetworkNodeException("SYNC_PULL_FAILED", "Không thể đọc thay đổi đồng bộ từ Cloud.", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new NetworkNodeException("SYNC_PULL_FAILED", "Đồng bộ Cloud bị gián đoạn.", e);
+        }
+    }
+
+    private FileMetadata fetchSyncedItem(String itemId) {
+        String encodedId = URLEncoder.encode(itemId, StandardCharsets.UTF_8).replace("+", "%20");
+        HttpRequest request = HttpRequest.newBuilder(webUri("/api/v1/sync/items/" + encodedId))
+                .timeout(Duration.ofSeconds(30))
+                .header("Authorization", "Bearer " + config.getAuthToken())
+                .GET()
+                .build();
+        try {
+            HttpResponse<String> response = newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+            JsonNode body = httpMapper.readTree(response.body());
+            if (response.statusCode() < 200 || response.statusCode() >= 300 || !body.path("success").asBoolean()) {
+                throw new NetworkNodeException("SYNC_PULL_FAILED",
+                        body.path("message").asText("Không thể đọc mục Cloud bị xung đột."));
+            }
+            return httpMapper.treeToValue(body.path("data"), FileMetadata.class);
+        } catch (IOException e) {
+            throw new NetworkNodeException("SYNC_PULL_FAILED", "Không thể đọc mục Cloud bị xung đột.", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new NetworkNodeException("SYNC_PULL_FAILED", "Đọc mục Cloud bị gián đoạn.", e);
+        }
+    }
+
+    private void applyCloudChange(SyncChange change, Consumer<Path> beforeLocalChange) {
+        FileMetadata metadata = change.metadata();
+        Path target = PathUtils.resolveSafePath(config.getSyncDirectory(), metadata.relativePath());
+        Path localTrash = config.getAppDir().resolve("sync-trash").resolve(metadata.itemId());
+        try {
+            if (("UPSERT".equals(change.action()) || "RESTORE".equals(change.action()))
+                    && metadata.itemId() != null) {
+                service.AgentSyncState.Entry previous = syncState.findByItemId(metadata.itemId());
+                if (previous != null && !previous.relativePath().equalsIgnoreCase(metadata.relativePath())) {
+                    Path oldPath = PathUtils.resolveSafePath(config.getSyncDirectory(), previous.relativePath());
+                    if (Files.exists(oldPath)) {
+                        beforeLocalChange.accept(oldPath);
+                        beforeLocalChange.accept(target);
+                        Files.createDirectories(target.getParent());
+                        if (Files.exists(target)) {
+                            createConflictCopy(oldPath, beforeLocalChange);
+                        } else {
+                            movePath(oldPath, target);
+                        }
+                    }
+                    syncState.movePathPrefix(previous.relativePath(), metadata.relativePath());
+                }
+            }
+            switch (change.action()) {
+                case "TRASH" -> {
+                    beforeLocalChange.accept(target);
+                    if (!metadata.directory() && Files.exists(target)) {
+                        Files.createDirectories(localTrash.getParent());
+                        movePath(target, localTrash);
+                    }
+                    syncState.removePathAndDescendants(metadata.relativePath());
+                }
+                case "PURGE" -> {
+                    beforeLocalChange.accept(target);
+                    if (metadata.directory()) {
+                        Files.deleteIfExists(target);
+                    } else {
+                        Files.deleteIfExists(target);
+                    }
+                    deleteTree(localTrash);
+                    syncState.removePathAndDescendants(metadata.relativePath());
+                }
+                case "UPSERT", "RESTORE" -> {
+                    beforeLocalChange.accept(target);
+                    if (metadata.directory()) {
+                        Files.createDirectories(target);
+                        syncState.record(metadata.relativePath(), metadata.itemId(), null,
+                                metadata.versionNumber(), true);
+                        return;
+                    }
+                    Path parent = target.getParent();
+                    if (parent == null) throw new IOException("Đường dẫn đồng bộ không có thư mục cha.");
+                    Files.createDirectories(parent);
+                    if (Files.exists(localTrash)) {
+                        if (Files.exists(target)) createConflictCopy(target, beforeLocalChange);
+                        movePath(localTrash, target);
+                        if (metadata.fileHash() != null
+                                && hashLocalFile(target).equalsIgnoreCase(metadata.fileHash())) {
+                            syncState.record(metadata.relativePath(), metadata.itemId(),
+                                    metadata.fileHash(), metadata.versionNumber(), false);
+                            return;
+                        }
+                    }
+                    if (Files.exists(target) && metadata.fileHash() != null
+                            && hashLocalFile(target).equalsIgnoreCase(metadata.fileHash())) {
+                        syncState.record(metadata.relativePath(), metadata.itemId(),
+                                metadata.fileHash(), metadata.versionNumber(), false);
+                        return;
+                    }
+                    if (Files.exists(target)) createConflictCopy(target, beforeLocalChange);
+                    downloadCloudFile(metadata.itemId(), target);
+                    syncState.record(metadata.relativePath(), metadata.itemId(),
+                            metadata.fileHash(), metadata.versionNumber(), false);
+                }
+                default -> throw new NetworkNodeException("SYNC_ACTION_INVALID",
+                        "Không nhận dạng được thay đổi đồng bộ: " + change.action());
+            }
+        } catch (IOException e) {
+            throw new NetworkNodeException("SYNC_APPLY_FAILED",
+                    "Không thể áp dụng thay đổi Cloud cho " + metadata.relativePath(), e);
+        }
+    }
+
+    private void createConflictCopy(Path source, Consumer<Path> beforeLocalChange) throws IOException {
+        String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+        String device = config.getDeviceName().replaceAll("[^A-Za-z0-9._-]", "_");
+        String fileName = source.getFileName().toString();
+        int dot = fileName.lastIndexOf('.');
+        String conflictName = dot > 0
+                ? fileName.substring(0, dot) + " (conflict " + device + " " + timestamp + ")" + fileName.substring(dot)
+                : fileName + " (conflict " + device + " " + timestamp + ")";
+        Path conflictPath = source.resolveSibling(conflictName);
+        int suffix = 1;
+        while (Files.exists(conflictPath)) {
+            conflictPath = source.resolveSibling(conflictName + " (" + suffix++ + ")");
+        }
+        beforeLocalChange.accept(conflictPath);
+        movePath(source, conflictPath);
+        syncFileToCloud(conflictPath, SyncAction.CREATE);
+    }
+
+    private String hashLocalFile(Path path) {
+        FileMetadata local = FileChunker.analyzeFile(
+                config.getSyncDirectory(), path, CloudConstants.DEFAULT_CHUNK_SIZE);
+        return local.fileHash();
+    }
+
+    private void downloadCloudFile(String itemId, Path target) throws IOException {
+        HttpRequest request = HttpRequest.newBuilder(webUri(
+                        "/api/v1/files/" + URLEncoder.encode(itemId, StandardCharsets.UTF_8).replace("+", "%20") + "/download"))
+                .timeout(Duration.ofMinutes(10))
+                .header("Authorization", "Bearer " + config.getAuthToken())
+                .GET()
+                .build();
+        HttpResponse<InputStream> response;
+        try {
+            response = newHttpClient().send(request, HttpResponse.BodyHandlers.ofInputStream());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Tải tệp từ Cloud bị gián đoạn.", e);
+        }
+        try (InputStream input = response.body()) {
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                String message = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+                throw new IOException("Không thể tải tệp từ Cloud: " + message);
+            }
+            Path parent = target.getParent();
+            Files.createDirectories(parent);
+            Path temporary = Files.createTempFile(parent, ".cloud-sync-", ".tmp");
+            try {
+                Files.copy(input, temporary, StandardCopyOption.REPLACE_EXISTING);
+                movePath(temporary, target);
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+        }
+    }
+
+    private void deleteSyncedItemByPath(Path path) {
+        String relativePath = PathUtils.toRelativePath(config.getSyncDirectory(), path);
+        String encodedPath = URLEncoder.encode(relativePath, StandardCharsets.UTF_8).replace("+", "%20");
+        HttpRequest request = HttpRequest.newBuilder(webUri("/api/v1/sync/items?path=" + encodedPath))
+                .timeout(Duration.ofSeconds(30))
+                .header("Authorization", "Bearer " + config.getAuthToken())
+                .DELETE()
+                .build();
+        try {
+            HttpResponse<String> response = newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 404) {
+                syncState.removePathAndDescendants(relativePath);
+                return;
+            }
+            JsonNode body = httpMapper.readTree(response.body());
+            if (response.statusCode() < 200 || response.statusCode() >= 300 || !body.path("success").asBoolean()) {
+                throw new NetworkNodeException("SYNC_DELETE_FAILED",
+                        body.path("message").asText("Không thể chuyển mục đã xóa vào thùng rác Cloud."));
+            }
+            syncState.removePathAndDescendants(relativePath);
+        } catch (IOException e) {
+            throw new NetworkNodeException("SYNC_DELETE_FAILED", "Không thể gửi thao tác xóa lên Cloud.", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new NetworkNodeException("SYNC_DELETE_FAILED", "Gửi thao tác xóa lên Cloud bị gián đoạn.", e);
+        }
+    }
+
+    private URI webUri(String path) {
+        HostPort master = resolveMasterEndpoint();
+        String scheme = config.isTlsEnabled() ? "https" : "http";
+        try {
+            URI base = new URI(scheme, null, master.host(), CloudConstants.DEFAULT_NODE_PORT, null, null, null);
+            return URI.create(base.toString() + path);
+        } catch (java.net.URISyntaxException e) {
+            throw new NetworkNodeException("INVALID_ENDPOINT", "Địa chỉ Web của Master không hợp lệ.", e);
+        }
+    }
+
+    private boolean isIgnoredPath(Path relativePath) {
+        for (Path segment : relativePath) {
+            String name = segment.toString();
+            if (Set.of(".git", ".idea", ".vscode", "node_modules", ".DS_Store",
+                    "Thumbs.db", "desktop.ini").contains(name)
+                    || name.startsWith("~$")
+                    || name.endsWith(".tmp")
+                    || name.endsWith(".crdownload")
+                    || name.endsWith(".part")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private HttpClient newHttpClient() {
+        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10));
+        if (config.isTlsEnabled()) {
+            builder.sslContext(TlsContextFactory.createClientContext(
+                    config.getTlsTrustStorePath(), config.getTlsTrustStorePassword()));
+        }
+        return builder.build();
+    }
+
+    private String pathKey(String relativePath) {
+        return PathUtils.normalizeRelativePath(relativePath).toLowerCase(Locale.ROOT);
+    }
+
+    private void movePath(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private void deleteTree(Path path) throws IOException {
+        if (!Files.exists(path)) return;
+        try (var walk = Files.walk(path)) {
+            for (Path entry : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(entry);
+            }
         }
     }
 

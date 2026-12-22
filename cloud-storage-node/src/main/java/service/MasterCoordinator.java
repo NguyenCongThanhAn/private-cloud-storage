@@ -62,34 +62,31 @@ public class MasterCoordinator implements AutoCloseable {
         this.webServer.start();
 
         String pubEndpoint = config.resolvePublicTcpEndpoint(upnpService.getExternalIpAddress());
-        NodeInfo selfInfo = config.toCurrentNodeInfo(lanIp, pubEndpoint, NodeInfo.NodeStatus.ONLINE);
-
         if (!allowFileStorage) {
-            selfInfo = new NodeInfo(
-                selfInfo.nodeId(),
-                selfInfo.nodeName(),
-                selfInfo.lanIpAddress(),
-                selfInfo.publicEndpoint(),
-                selfInfo.port(),
-                0L,
-                0L,
-                selfInfo.status(),
-                selfInfo.role(),
-                selfInfo.lastHeartbeat()
-            );
             logger.accept("[Master] Chế độ chỉ điều phối (Không chứa file - Dung lượng khai báo = 0).");
         } else {
             logger.accept("[Master] Chế độ kết hợp điều phối + lưu trữ file.");
         }
 
-        nodeRepository.upsertNode(selfInfo);
+        refreshSelfNode(lanIp, pubEndpoint, allowFileStorage);
         this.discoveryService = new LanDiscoveryService(config, null);
         this.discoveryService.start();
         logger.accept("[Master] Đã bật phản hồi dò tìm LAN qua UDP " + discoveryService.getListeningPort() + ".");
-        startClusterHealthMonitor();
+        startClusterHealthMonitor(lanIp, pubEndpoint, allowFileStorage);
     }
 
-    private void startClusterHealthMonitor() {
+    private void refreshSelfNode(String lanIp, String publicEndpoint, boolean allowFileStorage) {
+        NodeInfo selfInfo = config.toCurrentNodeInfo(lanIp, publicEndpoint, NodeInfo.NodeStatus.ONLINE);
+        if (!allowFileStorage) {
+            selfInfo = new NodeInfo(
+                    selfInfo.nodeId(), selfInfo.nodeName(), selfInfo.lanIpAddress(),
+                    selfInfo.publicEndpoint(), selfInfo.port(), 0L, 0L,
+                    selfInfo.status(), selfInfo.role(), selfInfo.lastHeartbeat());
+        }
+        nodeRepository.upsertNode(selfInfo);
+    }
+
+    private void startClusterHealthMonitor(String lanIp, String publicEndpoint, boolean allowFileStorage) {
         this.healthMonitorExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "Master-Heartbeat-Monitor");
             t.setDaemon(true);
@@ -100,20 +97,18 @@ public class MasterCoordinator implements AutoCloseable {
         healthMonitorExecutor.scheduleAtFixedRate(() -> {
             try {
                 long now = System.currentTimeMillis();
-                List<NodeInfo> nodes = nodeRepository.findAllNodes();
-                for (NodeInfo node : nodes) {
+                refreshSelfNode(lanIp, publicEndpoint, allowFileStorage);
+                long cutoff = now - CloudConstants.NODE_OFFLINE_TIMEOUT_MS;
+                for (NodeInfo node : nodeRepository.findStaleOnlineNodes(cutoff)) {
                     if (node.nodeId().equals(config.getNodeId())) continue;
-                    if (node.status() == NodeInfo.NodeStatus.ONLINE
-                            && (now - node.lastHeartbeat()) > CloudConstants.NODE_OFFLINE_TIMEOUT_MS) {
-                        NodeInfo offlineNode = new NodeInfo(
-                                node.nodeId(), node.nodeName(), node.lanIpAddress(),
-                                node.publicEndpoint(), node.port(), node.totalCapacity(),
-                                node.freeSpace(), NodeInfo.NodeStatus.OFFLINE,
-                                node.role(), node.lastHeartbeat()
-                        );
-                        nodeRepository.upsertNode(offlineNode);
-                        logger.accept("[Cluster] Node mất kết nối (OFFLINE): " + node.nodeName() + " (" + node.lanIpAddress() + ")");
-                    }
+                    NodeInfo offlineNode = new NodeInfo(
+                            node.nodeId(), node.nodeName(), node.lanIpAddress(),
+                            node.publicEndpoint(), node.port(), node.totalCapacity(),
+                            node.freeSpace(), NodeInfo.NodeStatus.OFFLINE,
+                            node.role(), node.lastHeartbeat()
+                    );
+                    nodeRepository.upsertNode(offlineNode);
+                    logger.accept("[Cluster] Node mất kết nối (OFFLINE): " + node.nodeName() + " (" + node.lanIpAddress() + ")");
                 }
             } catch (Exception e) {
                 logger.accept("[Error] Lỗi kiểm tra sức khỏe cụm: " + e.getMessage());

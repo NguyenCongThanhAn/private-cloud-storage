@@ -23,6 +23,7 @@ import protocol.binary.BinarySerializer;
 import protocol.binary.PacketSender;
 import protocol.binary.PacketType;
 import service.AgentEngine;
+import service.AgentSyncState;
 import watcher.FileSyncEvent;
 import watcher.FolderWatcherService;
 
@@ -50,6 +51,24 @@ class AgentSyncFlowTest {
 
     @TempDir
     Path tempRoot;
+
+    @Test
+    void syncManifestMovesFolderPathsAndPersistsItemIdentity() {
+        Path appDir = tempRoot.resolve("manifest-test");
+        AgentSyncState state = new AgentSyncState(appDir);
+        state.record("old-folder", "folder-id", null, true);
+        state.record("old-folder/test.txt", "file-id", "hash", 3, false);
+
+        state.movePathPrefix("old-folder", "new-folder");
+
+        assertNull(state.find("old-folder"));
+        assertEquals("/new-folder", state.findByItemId("folder-id").relativePath());
+        assertEquals("file-id", state.find("/new-folder/test.txt").itemId());
+        assertEquals(3, state.find("/new-folder/test.txt").versionNumber());
+
+        AgentSyncState reloaded = new AgentSyncState(appDir);
+        assertEquals("file-id", reloaded.find("/new-folder/test.txt").itemId());
+    }
 
     @Test
     void testAgentConfigSaveAndHardwareId() {
@@ -233,6 +252,32 @@ class AgentSyncFlowTest {
             assertEquals(movedFile, event.path());
             assertEquals(SyncAction.RENAME_OR_MOVE, event.action());
             assertEquals("testcode.cpp", event.oldRelativePath());
+        }
+    }
+
+    @Test
+    void watcherRecognizesRenamedDirectoryAsMove() throws Exception {
+        Path syncDir = tempRoot.resolve("watcher-directory-move-test");
+        Files.createDirectories(syncDir);
+        CompletableFuture<FileSyncEvent> createEvent = new CompletableFuture<>();
+        CompletableFuture<FileSyncEvent> moveEvent = new CompletableFuture<>();
+        try (FolderWatcherService watcher = new FolderWatcherService(syncDir, event -> {
+            if (event.action() == SyncAction.RENAME_OR_MOVE) {
+                moveEvent.complete(event);
+            } else if (event.action() == SyncAction.CREATE && Files.isDirectory(event.path())) {
+                createEvent.complete(event);
+            }
+        })) {
+            watcher.start();
+            Path originalDirectory = Files.createDirectory(syncDir.resolve("New Folder"));
+            assertEquals(originalDirectory, createEvent.get(8, TimeUnit.SECONDS).path());
+
+            Path renamedDirectory = syncDir.resolve("new");
+            Files.move(originalDirectory, renamedDirectory, StandardCopyOption.ATOMIC_MOVE);
+
+            FileSyncEvent event = moveEvent.get(8, TimeUnit.SECONDS);
+            assertEquals(renamedDirectory, event.path());
+            assertEquals("New Folder", event.oldRelativePath());
         }
     }
 

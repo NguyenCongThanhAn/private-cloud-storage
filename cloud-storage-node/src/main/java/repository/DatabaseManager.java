@@ -110,6 +110,64 @@ public class DatabaseManager implements AutoCloseable {
                 );
                 """,
                 """
+                CREATE TABLE IF NOT EXISTS sync_changes (
+                    change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    item_name TEXT NOT NULL,
+                    mime_type TEXT,
+                    is_directory INTEGER NOT NULL,
+                    version_number INTEGER NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    file_hash TEXT,
+                    last_update INTEGER NOT NULL
+                );
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_sync_changes_owner_id
+                ON sync_changes(owner_id, change_id);
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS cloud_items_sync_insert
+                AFTER INSERT ON cloud_items
+                BEGIN
+                    INSERT INTO sync_changes (
+                        owner_id, item_id, action, relative_path, item_name, mime_type,
+                        is_directory, version_number, file_size, file_hash, last_update
+                    )
+                    SELECT NEW.owner_id, NEW.id, 'UPSERT', NEW.relative_path, NEW.item_name,
+                           NEW.mime_type, NEW.is_directory, NEW.current_version,
+                           COALESCE(v.file_size, 0), v.file_hash, NEW.last_update
+                    FROM (SELECT 1) dummy
+                    LEFT JOIN file_versions v
+                      ON v.item_id = NEW.id AND v.version_number = NEW.current_version;
+                END;
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS cloud_items_sync_update
+                AFTER UPDATE ON cloud_items
+                BEGIN
+                    INSERT INTO sync_changes (
+                        owner_id, item_id, action, relative_path, item_name, mime_type,
+                        is_directory, version_number, file_size, file_hash, last_update
+                    )
+                    SELECT NEW.owner_id, NEW.id,
+                           CASE
+                             WHEN NEW.is_deleted = 2 THEN 'PURGE'
+                             WHEN OLD.is_deleted = 1 AND NEW.is_deleted = 0 THEN 'RESTORE'
+                             WHEN OLD.is_deleted = 0 AND NEW.is_deleted = 1 THEN 'TRASH'
+                             ELSE 'UPSERT'
+                           END,
+                           NEW.relative_path, NEW.item_name, NEW.mime_type, NEW.is_directory,
+                           NEW.current_version, COALESCE(v.file_size, 0), v.file_hash, NEW.last_update
+                    FROM (SELECT 1) dummy
+                    LEFT JOIN file_versions v
+                      ON v.item_id = NEW.id AND v.version_number = NEW.current_version;
+                END;
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS share_links (
                     link_id TEXT PRIMARY KEY,
                     created_by TEXT NOT NULL,
@@ -172,12 +230,71 @@ public class DatabaseManager implements AutoCloseable {
             for (String sql : ddlStatements) {
                 stmt.execute(sql);
             }
+            ensureUserEnabledColumn(conn);
             ensureSyncedItemsColumn(conn);
+            ensureTrashColumns(conn);
+            seedSyncChanges(conn);
             seedDefaultAdmin(conn);
             rotateLegacyDefaultAdminPassword(conn);
             System.out.println("[Database] Đã khởi tạo SQLite Schema thành công.");
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi khởi tạo SQLite Database", e);
+        }
+    }
+
+    private void seedSyncChanges(Connection conn) throws SQLException {
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM sync_changes")) {
+            if (rs.next() && rs.getLong(1) > 0) return;
+        }
+        try (Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("""
+                    INSERT INTO sync_changes (
+                        owner_id, item_id, action, relative_path, item_name, mime_type,
+                        is_directory, version_number, file_size, file_hash, last_update
+                    )
+                    SELECT c.owner_id, c.id,
+                           CASE WHEN c.is_deleted = 1 THEN 'TRASH'
+                                WHEN c.is_deleted = 2 THEN 'PURGE'
+                                ELSE 'UPSERT' END,
+                           c.relative_path, c.item_name, c.mime_type, c.is_directory,
+                           c.current_version, COALESCE(v.file_size, 0), v.file_hash, c.last_update
+                    FROM cloud_items c
+                    LEFT JOIN file_versions v
+                      ON v.item_id = c.id AND v.version_number = c.current_version
+                    """);
+        }
+    }
+
+    private void ensureTrashColumns(Connection conn) throws SQLException {
+        boolean hasDeletedAt = false;
+        try (Statement stmt = conn.createStatement();
+             ResultSet columns = stmt.executeQuery("PRAGMA table_info(cloud_items)")) {
+            while (columns.next()) {
+                if ("deleted_at".equals(columns.getString("name"))) {
+                    hasDeletedAt = true;
+                    break;
+                }
+            }
+        }
+        if (!hasDeletedAt) {
+            try (Statement stmt = conn.createStatement()) {
+                stmt.execute("ALTER TABLE cloud_items ADD COLUMN deleted_at INTEGER");
+            }
+        }
+    }
+
+    private void ensureUserEnabledColumn(Connection conn) throws SQLException {
+        try (Statement stmt = conn.createStatement();
+             ResultSet columns = stmt.executeQuery("PRAGMA table_info(users)")) {
+            while (columns.next()) {
+                if ("is_enabled".equals(columns.getString("name"))) {
+                    return;
+                }
+            }
+        }
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute("ALTER TABLE users ADD COLUMN is_enabled INTEGER NOT NULL DEFAULT 1");
         }
     }
 

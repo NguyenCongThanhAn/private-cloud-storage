@@ -38,6 +38,7 @@ import java.util.UUID;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 public class NodePacketDispatcher implements PacketDispatcher {
 
@@ -47,6 +48,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
     private final UserRepository userRepository;
     private final CloudItemRepository itemRepository;
     private final PortForwardingService upnpService;
+    private final Consumer<String> logger;
     private final Set<Socket> authenticatedAgentConnections = ConcurrentHashMap.newKeySet();
     private final Set<Socket> authenticatedClusterConnections = ConcurrentHashMap.newKeySet();
     private final Map<Socket, UserProfileResponse> authenticatedUsers = new ConcurrentHashMap<>();
@@ -59,7 +61,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
             UserRepository userRepository,
             PortForwardingService upnpService
     ) {
-        this(config, chunkStorageService, nodeRepository, userRepository, null, upnpService);
+        this(config, chunkStorageService, nodeRepository, userRepository, null, upnpService, System.out::println);
     }
 
     public NodePacketDispatcher(
@@ -70,12 +72,25 @@ public class NodePacketDispatcher implements PacketDispatcher {
             CloudItemRepository itemRepository,
             PortForwardingService upnpService
     ) {
+        this(config, chunkStorageService, nodeRepository, userRepository, itemRepository, upnpService, System.out::println);
+    }
+
+    public NodePacketDispatcher(
+            NodeConfig config,
+            ChunkStorageService chunkStorageService,
+            NodeRepository nodeRepository,
+            UserRepository userRepository,
+            CloudItemRepository itemRepository,
+            PortForwardingService upnpService,
+            Consumer<String> logger
+    ) {
         this.config = config;
         this.chunkStorageService = chunkStorageService;
         this.nodeRepository = nodeRepository;
         this.userRepository = userRepository;
         this.itemRepository = itemRepository;
         this.upnpService = upnpService;
+        this.logger = logger;
     }
 
     @Override
@@ -107,6 +122,12 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 UserProfileResponse user = requireAuthenticatedAgent(clientSocket, false);
                 yield handleChunkUploadAbort(frame.payload(), user, clientSocket);
             }
+            case ITEM_STORAGE_DELETE -> {
+                if (!authenticatedClusterConnections.contains(clientSocket)) {
+                    throw new NetworkNodeException("ACCESS_DENIED", "Chỉ node trong cụm mới được xóa dữ liệu lưu trữ.");
+                }
+                yield handleItemStorageDelete(frame.payload());
+            }
             case CHUNK_DOWNLOAD_REQ -> {
                 if (!authenticatedClusterConnections.contains(clientSocket)) {
                     requireAuthenticatedAgent(clientSocket, false);
@@ -133,6 +154,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 throw new NetworkNodeException("UNAUTHORIZED", "Sai mã bảo mật cụm (cluster.secret).");
             }
             if (config.isMaster() && req.nodeInfo() != null && nodeRepository != null) {
+                boolean wasOffline = isNodeOfflineOrNew(req.nodeInfo().nodeId());
                 NodeInfo updatedNode = new NodeInfo(
                         req.nodeInfo().nodeId(),
                         req.nodeInfo().nodeName(),
@@ -146,6 +168,9 @@ public class NodePacketDispatcher implements PacketDispatcher {
                         System.currentTimeMillis()
                 );
                 nodeRepository.upsertNode(updatedNode);
+                if (wasOffline) {
+                    logNodeConnected(updatedNode);
+                }
             } else if (!config.isMaster()) {
                 authenticatedClusterConnections.add(clientSocket);
                 authenticatedAgentTokenFingerprints.put(
@@ -223,6 +248,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
         }
 
         if (req.slaveNodeInfo() != null) {
+            boolean wasOffline = isNodeOfflineOrNew(req.slaveNodeInfo().nodeId());
             NodeInfo slave = new NodeInfo(
                     req.slaveNodeInfo().nodeId(),
                     req.slaveNodeInfo().nodeName(),
@@ -236,7 +262,9 @@ public class NodePacketDispatcher implements PacketDispatcher {
                     System.currentTimeMillis()
             );
             nodeRepository.upsertNode(slave);
-            System.out.printf("[Cluster] Đã xác thực và liên kết Slave Node mới: %s (%s)%n", slave.nodeName(), remoteIp);
+            if (wasOffline) {
+                logNodeConnected(slave);
+            }
         }
 
         String lanIp = NetworkIpUtils.getLocalLanIp();
@@ -302,6 +330,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
         NodeHeartbeatRequest hb = BinarySerializer.decodeHeartbeat(payload);
         if (hb.nodeInfo() != null) {
             NodeInfo info = hb.nodeInfo();
+            boolean wasOffline = isNodeOfflineOrNew(info.nodeId());
             NodeInfo refreshed = new NodeInfo(
                     info.nodeId(),
                     info.nodeName(),
@@ -315,6 +344,9 @@ public class NodePacketDispatcher implements PacketDispatcher {
                     System.currentTimeMillis()
             );
             nodeRepository.upsertNode(refreshed);
+            if (wasOffline) {
+                logNodeConnected(refreshed);
+            }
         }
         return new BinaryPacketCodec.BinaryFrame(
                 BinaryPacketCodec.PROTOCOL_VERSION,
@@ -322,6 +354,16 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 PacketType.PONG,
                 new byte[0]
         );
+    }
+
+    private boolean isNodeOfflineOrNew(String nodeId) {
+        return nodeRepository.findNodeById(nodeId)
+                .map(node -> node.status() != NodeInfo.NodeStatus.ONLINE)
+                .orElse(true);
+    }
+
+    private void logNodeConnected(NodeInfo node) {
+        logger.accept("[Cluster] Node kết nối (ONLINE): " + node.nodeName() + " (" + node.lanIpAddress() + ")");
     }
 // =========================================================================
 // 5. ĐIỀU PHỐI ĐỒNG BỘ FILE TỪ AGENT (SYNC_CHECK_REQ -> SYNC_CHECK_RES)
@@ -339,6 +381,20 @@ public class NodePacketDispatcher implements PacketDispatcher {
         FileMetadata meta = req.fileMetadata();
         if (meta == null || meta.relativePath() == null || meta.relativePath().isBlank()) {
             throw new NetworkNodeException("INVALID_PATH", "Đường dẫn đồng bộ không hợp lệ.");
+        }
+        if (req.action() == SyncAction.RENAME_OR_MOVE && meta.directory()) {
+            if (itemRepository == null || req.oldRelativePath() == null || req.oldRelativePath().isBlank()) {
+                throw new NetworkNodeException("INVALID_PATH", "Thiếu đường dẫn cũ của thư mục cần di chuyển.");
+            }
+            FileMetadata oldDirectory = itemRepository.findItemByOwnerAndRelativePath(
+                    user.userId(), req.oldRelativePath()).orElse(null);
+            if (oldDirectory == null) {
+                itemRepository.ensureSyncedDirectory(user.userId(), meta.relativePath());
+                return syncCheckResponse(SyncAction.NO_ACTION, null, 0, null, List.of(), null);
+            }
+            FileMetadata moved = itemRepository.moveSyncedDirectory(user.userId(), req.oldRelativePath(), meta);
+            return syncCheckResponse(
+                    SyncAction.NO_ACTION, moved.itemId(), moved.versionNumber(), null, List.of(), null);
         }
         if (meta.directory()) {
             if (itemRepository == null) {
@@ -377,6 +433,21 @@ public class NodePacketDispatcher implements PacketDispatcher {
         }
         if (existing != null && existing.fileHash() != null && existing.fileHash().equalsIgnoreCase(meta.fileHash())) {
             return syncCheckResponse(SyncAction.NO_ACTION, existing.itemId(), existing.versionNumber(), null, List.of(), null);
+        }
+        if (existing != null) {
+            boolean sameCloudItem = existing.itemId().equals(meta.itemId());
+            boolean staleVersion = sameCloudItem && meta.versionNumber() < existing.versionNumber();
+            boolean untrackedCreate = !sameCloudItem
+                    && (req.action() == SyncAction.CREATE || req.action() == SyncAction.UPDATE);
+            if (staleVersion || untrackedCreate) {
+                return syncCheckResponse(
+                        SyncAction.CONFLICT,
+                        existing.itemId(),
+                        existing.versionNumber(),
+                        null,
+                        List.of(),
+                        null);
+            }
         }
         String lanIp = NetworkIpUtils.getLocalLanIp();
         String pubIp = upnpService != null ? upnpService.getExternalIpAddress() : null;
@@ -550,6 +621,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 System.currentTimeMillis())) {
             throw new NetworkNodeException("ACCESS_DENIED", "Yêu cầu hủy upload không có quyền hợp lệ.");
         }
+
         ChunkAckPayload ack = chunkStorageService.deleteItemStorage(upload.itemId())
                 ? ChunkAckPayload.ok(upload.itemId(), -1)
                 : ChunkAckPayload.fail(upload.itemId(), -1, ErrorCode.CHUNK_WRITE_ERROR);
@@ -560,6 +632,22 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 BinarySerializer.encodeChunkAck(ack)
         );
     }
+
+    private BinaryPacketCodec.BinaryFrame handleItemStorageDelete(byte[] payload) {
+        String itemId = new String(payload, java.nio.charset.StandardCharsets.UTF_8);
+        if (itemId.isBlank() || itemId.length() > 256) {
+            throw new NetworkNodeException("INVALID_REQUEST", "Mã mục cần xóa không hợp lệ.");
+        }
+        ChunkAckPayload ack = chunkStorageService.deleteItemStorage(itemId)
+                ? ChunkAckPayload.ok(itemId, -1)
+                : ChunkAckPayload.fail(itemId, -1, ErrorCode.CHUNK_WRITE_ERROR);
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.CHUNK_ACK,
+                BinarySerializer.encodeChunkAck(ack));
+    }
+
 // =========================================================================
 // 7. ĐỌC MẢNH DỮ LIỆU TRẢ VỀ (CHUNK_DOWNLOAD_REQ -> CHUNK_DOWNLOAD_RES)
 // =========================================================================
@@ -602,6 +690,11 @@ public class NodePacketDispatcher implements PacketDispatcher {
         UserProfileResponse user = authenticatedUsers.get(clientSocket);
         if (masterOnly && authenticatedUsers.get(clientSocket) == null) {
             throw new NetworkNodeException("ACCESS_DENIED", "Thao tác này chỉ được xử lý bởi Master đã xác thực Agent.");
+        }
+        if (user != null && userRepository != null && !userRepository.isUserEnabled(user.userId())) {
+            authenticatedAgentConnections.remove(clientSocket);
+            authenticatedUsers.remove(clientSocket);
+            throw new NetworkNodeException("UNAUTHORIZED", "Tài khoản đã bị vô hiệu hóa.");
         }
         return user;
     }

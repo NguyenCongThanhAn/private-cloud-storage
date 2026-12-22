@@ -89,7 +89,8 @@ public class NodeEngine {
                         (masterCoordinator != null) ? masterCoordinator.getNodeRepository() : null,
                         (masterCoordinator != null) ? masterCoordinator.getUserRepository() : null,
                         (masterCoordinator != null) ? masterCoordinator.getItemRepository() : null,
-                        upnpService
+                        upnpService,
+                        this::emitLog
                 );
                 this.tcpServer = new BinarySocketServer(config, dispatcher, clientIp ->
                         masterCoordinator == null

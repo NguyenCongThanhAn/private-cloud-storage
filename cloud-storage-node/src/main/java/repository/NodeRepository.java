@@ -49,7 +49,7 @@ public class NodeRepository {
             ps.setLong(7, node.freeSpace());
             ps.setString(8, node.status().name());
             ps.setString(9, node.role().name());
-            ps.setLong(10, System.currentTimeMillis());
+            ps.setLong(10, node.lastHeartbeat());
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi cập nhật thông tin Storage Node", e);
@@ -105,6 +105,23 @@ public class NodeRepository {
             }
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi lấy danh sách Storage Node", e);
+        }
+        return list;
+    }
+
+    public List<NodeInfo> findStaleOnlineNodes(long heartbeatCutoff) {
+        List<NodeInfo> list = new ArrayList<>();
+        String sql = "SELECT * FROM storage_nodes WHERE status = 'ONLINE' AND last_heartbeat < ?";
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, heartbeatCutoff);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    list.add(mapRow(rs));
+                }
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi tìm Storage Node mất heartbeat", e);
         }
         return list;
     }

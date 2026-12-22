@@ -30,6 +30,7 @@
       <nav class="file-views" aria-label="Nguồn tệp">
         <button id="web-files-tab" class="button button-secondary" type="button" aria-pressed="true">Tệp trên web</button>
         <button id="synced-files-tab" class="button button-quiet" type="button" aria-pressed="false">Thư mục đồng bộ</button>
+        <button id="trash-tab" class="button button-quiet" type="button" aria-pressed="false">Thùng rác</button>
       </nav>
       <div class="files-heading">
         <div>
@@ -49,6 +50,24 @@
         </table>
       </div>
       <p id="empty-state" class="empty-state hidden">Thư mục này chưa có tệp.</p>
+    </section>
+
+    <section id="trash-panel" class="card hidden">
+      <div class="files-heading">
+        <div>
+          <h1>Thùng rác</h1>
+          <p class="muted">Mục đã xóa được giữ tối đa 90 ngày. Khôi phục hoặc xóa vĩnh viễn tại đây.</p>
+        </div>
+        <button id="refresh-trash" class="button button-secondary" type="button">Làm mới</button>
+      </div>
+      <p id="trash-message" class="message" role="status"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Tên</th><th>Loại</th><th>Đã xóa</th><th><span class="sr-only">Thao tác</span></th></tr></thead>
+          <tbody id="trash-list"></tbody>
+        </table>
+      </div>
+      <p id="trash-empty" class="empty-state hidden">Thùng rác đang trống.</p>
     </section>
 
     <section id="shares-panel" class="card hidden">
@@ -96,6 +115,28 @@
           <button class="button button-primary" type="submit">Tạo liên kết</button>
         </div>
       </form>
+    </dialog>
+    <dialog id="preview-dialog" class="preview-dialog">
+      <div class="preview-heading">
+        <h2 id="preview-title">Xem trước tệp</h2>
+        <button id="preview-close" class="button button-quiet" type="button" aria-label="Đóng xem trước">Đóng</button>
+      </div>
+      <p id="preview-message" class="message" role="status"></p>
+      <iframe id="file-preview" title="Xem trước tệp" sandbox></iframe>
+    </dialog>
+    <dialog id="versions-dialog" class="versions-dialog">
+      <div class="preview-heading">
+        <h2 id="versions-title">Lịch sử phiên bản</h2>
+        <button id="versions-close" class="button button-quiet" type="button">Đóng</button>
+      </div>
+      <p id="versions-message" class="message" role="status"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Phiên bản</th><th>Thời gian</th><th>Dung lượng</th><th>Thiết bị</th><th><span class="sr-only">Thao tác</span></th></tr></thead>
+          <tbody id="versions-list"></tbody>
+        </table>
+      </div>
+      <p id="versions-empty" class="empty-state hidden">Tệp chưa có lịch sử phiên bản.</p>
     </dialog>
   </main>
 </body>

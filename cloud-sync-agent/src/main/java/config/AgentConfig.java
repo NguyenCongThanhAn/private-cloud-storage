@@ -24,6 +24,7 @@ public final class AgentConfig {
     private Path syncDirectory;
     private String masterEndpoint;
     private String authToken;
+    private long syncCursor;
     private boolean encryptionEnabled;
     private boolean setupCompleted;
     private boolean tlsEnabled;
@@ -39,6 +40,7 @@ public final class AgentConfig {
         this.syncDirectory = Paths.get(props.getProperty("agent.sync.dir", defaultSync)).toAbsolutePath().normalize();
         this.masterEndpoint = props.getProperty("agent.master.endpoint", "").trim();
         this.authToken = props.getProperty("agent.auth.token", "").trim();
+        this.syncCursor = Long.parseLong(props.getProperty("agent.sync.cursor", "0"));
         this.encryptionEnabled = Boolean.parseBoolean(props.getProperty("agent.encryption.enabled", "false"));
         this.setupCompleted = Boolean.parseBoolean(props.getProperty("agent.setup.completed", "false"));
         this.tlsEnabled = Boolean.parseBoolean(props.getProperty("tls.enabled", "false"));
@@ -92,10 +94,24 @@ public final class AgentConfig {
      * hộp thoại
      */
     public synchronized void saveSettings(Path newSyncDir, String newMasterEndpoint, String newAuthToken) {
-        this.syncDirectory = newSyncDir.toAbsolutePath().normalize();
-        this.masterEndpoint = (newMasterEndpoint != null) ? newMasterEndpoint.trim() : "";
-        this.authToken = (newAuthToken != null) ? newAuthToken.trim() : "";
+        Path normalizedSyncDir = newSyncDir.toAbsolutePath().normalize();
+        String normalizedMasterEndpoint = (newMasterEndpoint != null) ? newMasterEndpoint.trim() : "";
+        String normalizedAuthToken = (newAuthToken != null) ? newAuthToken.trim() : "";
+        boolean resetSyncState = !this.syncDirectory.equals(normalizedSyncDir)
+                || !this.masterEndpoint.equals(normalizedMasterEndpoint)
+                || !this.authToken.equals(normalizedAuthToken);
+        this.syncDirectory = normalizedSyncDir;
+        this.masterEndpoint = normalizedMasterEndpoint;
+        this.authToken = normalizedAuthToken;
         this.setupCompleted = true;
+        if (resetSyncState) {
+            this.syncCursor = 0;
+            try {
+                Files.deleteIfExists(appDir.resolve("sync-manifest.properties"));
+            } catch (IOException e) {
+                throw new RuntimeException("Không thể đặt lại trạng thái đồng bộ Agent", e);
+            }
+        }
 
         Path configFile = appDir.resolve(CONFIG_FILE);
         Properties props = new Properties();
@@ -108,6 +124,7 @@ public final class AgentConfig {
             props.setProperty("agent.sync.dir", this.syncDirectory.toString());
             props.setProperty("agent.master.endpoint", this.masterEndpoint);
             props.setProperty("agent.auth.token", this.authToken);
+            props.setProperty("agent.sync.cursor", Long.toString(this.syncCursor));
             props.setProperty("agent.setup.completed", "true");
 
             try (OutputStream os = Files.newOutputStream(configFile)) {
@@ -149,6 +166,32 @@ public final class AgentConfig {
             }
         } catch (IOException e) {
             throw new RuntimeException("Không thể xóa Token khỏi cấu hình Agent", e);
+        }
+    }
+
+    public synchronized long getSyncCursor() {
+        return syncCursor;
+    }
+
+    public synchronized void saveSyncCursor(long cursor) {
+        if (cursor < syncCursor) {
+            throw new IllegalArgumentException("Sync cursor cannot move backwards.");
+        }
+        this.syncCursor = cursor;
+        Path configFile = appDir.resolve(CONFIG_FILE);
+        Properties props = new Properties();
+        try {
+            if (Files.exists(configFile)) {
+                try (InputStream is = Files.newInputStream(configFile)) {
+                    props.load(is);
+                }
+            }
+            props.setProperty("agent.sync.cursor", Long.toString(cursor));
+            try (OutputStream os = Files.newOutputStream(configFile)) {
+                props.store(os, "Private Cloud Desktop Agent Configuration");
+            }
+        } catch (IOException e) {
+            throw new RuntimeException("Không thể lưu vị trí đồng bộ Agent", e);
         }
     }
 

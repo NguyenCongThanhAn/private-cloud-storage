@@ -45,6 +45,7 @@ public class FolderWatcherService implements AutoCloseable {
     private final Map<Path, String> pendingMoveOrigins = new ConcurrentHashMap<>();
     private final Map<Path, Object> fileKeysByPath = new ConcurrentHashMap<>();
     private final Set<Path> knownFilePaths = ConcurrentHashMap.newKeySet();
+    private final Set<Path> knownDirectories = ConcurrentHashMap.newKeySet();
     private final Map<Path, PendingMove> pendingMovePaths = new ConcurrentHashMap<>();
     private final ScheduledExecutorService debounceScheduler;
 
@@ -54,10 +55,14 @@ public class FolderWatcherService implements AutoCloseable {
 
     private static final class PendingMove {
         private final Object fileKey;
+        private final boolean directory;
+        private final long createdAtNanos;
         private ScheduledFuture<?> expiration;
 
-        private PendingMove(Object fileKey) {
+        private PendingMove(Object fileKey, boolean directory) {
             this.fileKey = fileKey;
+            this.directory = directory;
+            this.createdAtNanos = System.nanoTime();
         }
     }
 
@@ -103,6 +108,9 @@ public class FolderWatcherService implements AutoCloseable {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 rememberFileKey(dir, attrs);
+                Path normalized = dir.toAbsolutePath().normalize();
+                knownFilePaths.add(normalized);
+                knownDirectories.add(normalized);
                 registerSingleDirectory(dir);
                 return FileVisitResult.CONTINUE;
             }
@@ -187,8 +195,7 @@ public class FolderWatcherService implements AutoCloseable {
 
                 if (!paused) {
                     SyncAction action = mapEventKindToSyncAction(kind);
-                    if (oldRelativePath != null
-                            || (kind == StandardWatchEventKinds.ENTRY_CREATE && !pendingMovePaths.isEmpty())) {
+                    if (oldRelativePath != null) {
                         action = SyncAction.RENAME_OR_MOVE;
                     }
                     scheduleDebouncedEvent(childPath, action, oldRelativePath);
@@ -206,7 +213,7 @@ public class FolderWatcherService implements AutoCloseable {
     }
 
     /**
-     * Gom nhóm các sự kiện liên tiếp trên cùng 1 file và chờ 1.5 giây để file ghi xong hoàn toàn
+     * Gom nhóm các sự kiện liên tiếp trên cùng một đường dẫn để chờ thao tác ghi hoàn tất.
      */
     private void scheduleDebouncedEvent(Path filePath, SyncAction action, String oldRelativePath) {
         if (oldRelativePath != null) {
@@ -252,11 +259,8 @@ public class FolderWatcherService implements AutoCloseable {
     }
 
     private void rememberFileKey(Path path, BasicFileAttributes attributes) {
-        if (!attributes.isDirectory()) {
-            knownFilePaths.add(path.toAbsolutePath().normalize());
-        }
         Object fileKey = attributes.fileKey();
-        if (fileKey == null || attributes.isDirectory()) {
+        if (fileKey == null) {
             return;
         }
         Path normalized = path.toAbsolutePath().normalize();
@@ -269,7 +273,8 @@ public class FolderWatcherService implements AutoCloseable {
             return;
         }
         Object fileKey = fileKeysByPath.remove(normalized);
-        PendingMove pendingMove = new PendingMove(fileKey);
+        boolean directory = knownDirectories.remove(normalized);
+        PendingMove pendingMove = new PendingMove(fileKey, directory);
         PendingMove replaced = pendingMovePaths.put(normalized, pendingMove);
         if (replaced != null && replaced.expiration != null) {
             replaced.expiration.cancel(false);
@@ -283,18 +288,24 @@ public class FolderWatcherService implements AutoCloseable {
     private String findMovedFromPath(Path createdPath) {
         try {
             BasicFileAttributes attributes = Files.readAttributes(createdPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            if (attributes.isDirectory()) {
-                return null;
-            }
             Object fileKey = attributes.fileKey();
+            boolean directory = attributes.isDirectory();
             rememberFileKey(createdPath, attributes);
             Path oldPath = pendingMovePaths.entrySet().stream()
+                    .filter(entry -> entry.getValue().directory == directory)
                     .filter(entry -> fileKey != null && fileKey.equals(entry.getValue().fileKey))
                     .map(Map.Entry::getKey)
                     .findFirst()
                     .orElse(null);
-            if (oldPath == null && pendingMovePaths.size() == 1) {
-                oldPath = pendingMovePaths.keySet().iterator().next();
+            if (oldPath == null) {
+                long fallbackWindowNanos = TimeUnit.SECONDS.toNanos(2);
+                var possibleMoves = pendingMovePaths.entrySet().stream()
+                        .filter(entry -> entry.getValue().directory == directory)
+                        .filter(entry -> System.nanoTime() - entry.getValue().createdAtNanos <= fallbackWindowNanos)
+                        .toList();
+                if (possibleMoves.size() == 1) {
+                    oldPath = possibleMoves.get(0).getKey();
+                }
             }
             if (oldPath == null) {
                 return null;
@@ -306,10 +317,25 @@ public class FolderWatcherService implements AutoCloseable {
             if (oldPath.equals(createdPath)) {
                 return null;
             }
+            if (directory) {
+                clearKnownSubtree(oldPath);
+            }
             return rootDir.relativize(oldPath).toString().replace('\\', '/');
         } catch (IOException e) {
             return null;
         }
+    }
+
+    private void clearKnownSubtree(Path movedFromPath) {
+        knownFilePaths.removeIf(path -> path.startsWith(movedFromPath));
+        knownDirectories.removeIf(path -> path.startsWith(movedFromPath));
+        fileKeysByPath.keySet().removeIf(path -> path.startsWith(movedFromPath));
+        pendingMovePaths.forEach((path, move) -> {
+            if (path.startsWith(movedFromPath) && pendingMovePaths.remove(path, move)
+                    && move.expiration != null) {
+                move.expiration.cancel(false);
+            }
+        });
     }
 
     /**

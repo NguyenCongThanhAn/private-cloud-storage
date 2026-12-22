@@ -5,6 +5,7 @@ import dto.auth.UserProfileResponse;
 import model.AccountTier;
 import model.NodeInfo;
 import model.UserRole;
+import repository.FirewallRepository;
 import repository.UserRepository;
 import service.NodeEngine;
 
@@ -38,6 +39,9 @@ public class MasterPanel extends JPanel {
 
     private DefaultTableModel userTableModel;
     private JTable userTable;
+
+    private DefaultTableModel firewallTableModel;
+    private JTable firewallTable;
 
     private DefaultListModel<String> logListModel;
 
@@ -96,6 +100,7 @@ public class MasterPanel extends JPanel {
         tabs.setFont(new Font("Segoe UI", Font.BOLD, 13));
 
         tabs.addTab("🖥 Cụm Storage Nodes", createNodesTab());
+        tabs.addTab("🛡 Tường lửa IP", createFirewallTab());
         tabs.addTab("👥 Quản lý Tài khoản & Quota", createUsersTab());
         tabs.addTab("📜 Nhật ký hệ thống", createLogsTab());
 
@@ -162,6 +167,72 @@ public class MasterPanel extends JPanel {
         return panel;
     }
 
+    private JPanel createFirewallTab() {
+        JPanel panel = new JPanel(new BorderLayout(0, 10));
+        panel.setBackground(Color.WHITE);
+        panel.setBorder(new EmptyBorder(12, 12, 12, 12));
+
+        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        toolbar.setBackground(Color.WHITE);
+        JButton blockBtn = styledButton("⛔ Chặn IP", new Color(180, 45, 55));
+        JButton unblockBtn = styledButton("✅ Bỏ chặn IP đã chọn", successGreen);
+        JButton refreshBtn = styledButton("🔄 Làm mới", blue);
+        toolbar.add(blockBtn);
+        toolbar.add(unblockBtn);
+        toolbar.add(refreshBtn);
+        JPanel heading = new JPanel(new BorderLayout(0, 6));
+        heading.setBackground(Color.WHITE);
+        JLabel note = new JLabel("Danh sách này chặn IP truy cập TCP vào ứng dụng Private Cloud; không thay đổi Windows Defender Firewall.");
+        note.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        note.setForeground(new Color(100, 110, 125));
+        heading.add(toolbar, BorderLayout.NORTH);
+        heading.add(note, BorderLayout.SOUTH);
+        panel.add(heading, BorderLayout.NORTH);
+
+        firewallTableModel = new DefaultTableModel(
+                new String[]{"IP bị chặn", "Lý do", "Thời điểm"}, 0) {
+            @Override
+            public boolean isCellEditable(int row, int column) {
+                return false;
+            }
+        };
+        firewallTable = new JTable(firewallTableModel);
+        firewallTable.setRowHeight(28);
+        firewallTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        panel.add(new JScrollPane(firewallTable), BorderLayout.CENTER);
+
+        blockBtn.addActionListener(e -> {
+            String ip = JOptionPane.showInputDialog(this, "Địa chỉ IP cần chặn:", "Chặn IP",
+                    JOptionPane.QUESTION_MESSAGE);
+            if (ip == null || ip.isBlank()) return;
+            String reason = JOptionPane.showInputDialog(this, "Lý do (không bắt buộc):", "Chặn IP",
+                    JOptionPane.QUESTION_MESSAGE);
+            try {
+                engine.getMasterCoordinator().getFirewallRepository().blockIp(
+                        ip.trim(), reason == null ? "" : reason.trim());
+                refreshAll();
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(this, ex.getMessage(), "Không thể chặn IP", JOptionPane.ERROR_MESSAGE);
+            }
+        });
+        unblockBtn.addActionListener(e -> {
+            int row = firewallTable.getSelectedRow();
+            if (row < 0) {
+                JOptionPane.showMessageDialog(this, "Vui lòng chọn một IP trong bảng.");
+                return;
+            }
+            String ip = firewallTableModel.getValueAt(row, 0).toString();
+            try {
+                engine.getMasterCoordinator().getFirewallRepository().unblockIp(ip);
+                refreshAll();
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(this, ex.getMessage(), "Không thể bỏ chặn IP", JOptionPane.ERROR_MESSAGE);
+            }
+        });
+        refreshBtn.addActionListener(e -> refreshAll());
+        return panel;
+    }
+
     private JPanel createUsersTab() {
         JPanel panel = new JPanel(new BorderLayout(0, 10));
         panel.setBackground(Color.WHITE);
@@ -172,14 +243,16 @@ public class MasterPanel extends JPanel {
 
         JButton addUserBtn = styledButton("➕ Thêm người dùng mới", successGreen);
         JButton editPermBtn = styledButton("✏ Sửa quyền & Hạn mức (Quota)", blue);
+        JButton toggleUserBtn = styledButton("⏸ Vô hiệu hóa / Kích hoạt", new Color(111, 66, 193));
         JButton refreshUserBtn = styledButton("🔄 Làm mới", navy);
 
         toolbar.add(addUserBtn);
         toolbar.add(editPermBtn);
+        toolbar.add(toggleUserBtn);
         toolbar.add(refreshUserBtn);
         panel.add(toolbar, BorderLayout.NORTH);
 
-        String[] cols = {"User ID", "Tên đăng nhập", "Email", "Vai trò", "Gói tài khoản", "Đã dùng", "Hạn mức (Quota)"};
+        String[] cols = {"User ID", "Tên đăng nhập", "Email", "Vai trò", "Gói tài khoản", "Đã dùng", "Hạn mức (Quota)", "Trạng thái"};
         userTableModel = new DefaultTableModel(cols, 0) {
             @Override
             public boolean isCellEditable(int row, int column) {
@@ -204,7 +277,8 @@ public class MasterPanel extends JPanel {
             }
             String userId = userTableModel.getValueAt(row, 0).toString();
             UserRepository userRepo = engine.getMasterCoordinator().getUserRepository();
-            UserProfileResponse target = userRepo.findAllUsers().stream()
+            UserProfileResponse target = userRepo.findAllUsersForAdmin().stream()
+                    .map(UserRepository.AdminUserProfile::profile)
                     .filter(u -> u.userId().equals(userId))
                     .findFirst().orElse(null);
             if (target == null) {
@@ -216,6 +290,29 @@ public class MasterPanel extends JPanel {
             if (dialog.isConfirmed()) {
                 userRepo.updateUserQuotaAndRole(userId, dialog.getSelectedRole(), dialog.getSelectedTier(), dialog.getSelectedQuotaBytes());
                 refreshAll();
+            }
+        });
+
+        toggleUserBtn.addActionListener(e -> {
+            int row = userTable.getSelectedRow();
+            if (row < 0) {
+                JOptionPane.showMessageDialog(this, "Vui lòng chọn một tài khoản trong bảng.");
+                return;
+            }
+            String userId = userTableModel.getValueAt(row, 0).toString();
+            boolean enabled = "Đang hoạt động".equals(userTableModel.getValueAt(row, 7));
+            boolean nextEnabled = !enabled;
+            String action = nextEnabled ? "kích hoạt" : "vô hiệu hóa";
+            if (JOptionPane.showConfirmDialog(this,
+                    "Bạn có chắc muốn " + action + " tài khoản này?",
+                    "Xác nhận trạng thái tài khoản", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) {
+                return;
+            }
+            try {
+                engine.getMasterCoordinator().getUserRepository().setUserEnabled(userId, nextEnabled);
+                refreshAll();
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(this, ex.getMessage(), "Không thể cập nhật tài khoản", JOptionPane.ERROR_MESSAGE);
             }
         });
 
@@ -328,10 +425,11 @@ public class MasterPanel extends JPanel {
         }
         UserRepository userRepo = engine.getMasterCoordinator().getUserRepository();
         if (userRepo != null) {
-            List<UserProfileResponse> users = userRepo.findAllUsers();
+            List<UserRepository.AdminUserProfile> users = userRepo.findAllUsersForAdmin();
             userCountStatLabel.setText(users.size() + " tài khoản");
             userTableModel.setRowCount(0);
-            for (UserProfileResponse u : users) {
+            for (UserRepository.AdminUserProfile adminUser : users) {
+                UserProfileResponse u = adminUser.profile();
                 userTableModel.addRow(new Object[]{
                     u.userId(),
                     u.username(),
@@ -339,7 +437,21 @@ public class MasterPanel extends JPanel {
                     u.role().name(),
                     u.tier().name(),
                     formatBytes(u.usedStorage()),
-                    formatBytes(u.storageQuota())
+                    formatBytes(u.storageQuota()),
+                    adminUser.enabled() ? "Đang hoạt động" : "Đã vô hiệu hóa"
+                });
+            }
+        }
+        if (engine.getMasterCoordinator().getFirewallRepository() != null) {
+            List<FirewallRepository.FirewallRule> rules =
+                    engine.getMasterCoordinator().getFirewallRepository().findBlockedIps();
+            firewallTableModel.setRowCount(0);
+            SimpleDateFormat firewallDateFormat = new SimpleDateFormat("HH:mm:ss dd/MM/yyyy");
+            for (FirewallRepository.FirewallRule rule : rules) {
+                firewallTableModel.addRow(new Object[]{
+                    rule.ipAddress(),
+                    rule.reason(),
+                    firewallDateFormat.format(new Date(rule.createdAt()))
                 });
             }
         }

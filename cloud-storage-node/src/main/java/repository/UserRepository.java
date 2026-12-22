@@ -20,6 +20,8 @@ import java.util.UUID;
 
 public class UserRepository {
 
+    public record AdminUserProfile(UserProfileResponse profile, boolean enabled) {}
+
     private final DatabaseManager dbManager;
 
     public UserRepository(DatabaseManager dbManager) {
@@ -27,7 +29,7 @@ public class UserRepository {
     }
 
     public boolean verifyAdminCredentials(String username, String rawPassword) {
-        String sql = "SELECT password_hash, password_salt, role FROM users WHERE username = ?";
+        String sql = "SELECT password_hash, password_salt, role, is_enabled FROM users WHERE username = ?";
         try (Connection conn = dbManager.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, username);
@@ -38,7 +40,9 @@ public class UserRepository {
                     String role = rs.getString("role");
 
                     String inputHash = HashUtils.sha256(rawPassword + salt);
-                    return UserRole.ADMIN.name().equals(role) && dbHash.equals(inputHash);
+                    return UserRole.ADMIN.name().equals(role)
+                            && rs.getInt("is_enabled") == 1
+                            && dbHash.equals(inputHash);
                 }
             }
         } catch (SQLException e) {
@@ -70,6 +74,9 @@ public class UserRepository {
 
                 if (!dbHash.equals(inputHash)) {
                     throw new NetworkNodeException("UNAUTHORIZED", "Sai mật khẩu đăng nhập.");
+                }
+                if (rs.getInt("is_enabled") != 1) {
+                    throw new NetworkNodeException("UNAUTHORIZED", "Tài khoản đã bị vô hiệu hóa.");
                 }
 
                 String userId = rs.getString("id");
@@ -115,7 +122,7 @@ public class UserRepository {
         String sql = """
                 SELECT u.* FROM users u
                 JOIN user_devices d ON d.user_id = u.id
-                WHERE d.access_token = ?
+                WHERE d.access_token = ? AND u.is_enabled = 1
                 """;
         try (Connection conn = dbManager.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -135,6 +142,19 @@ public class UserRepository {
             }
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi xác minh token truy cập", e);
+        }
+    }
+
+    public boolean isUserEnabled(String userId) {
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT is_enabled FROM users WHERE id = ?")) {
+            ps.setString(1, userId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt("is_enabled") == 1;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi kiểm tra trạng thái người dùng", e);
         }
     }
 
@@ -301,6 +321,31 @@ public class UserRepository {
         return list;
     }
 
+    public List<AdminUserProfile> findAllUsersForAdmin() {
+        List<AdminUserProfile> list = new ArrayList<>();
+        String sql = "SELECT * FROM users ORDER BY created_at ASC";
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                UserProfileResponse profile = new UserProfileResponse(
+                        rs.getString("id"),
+                        rs.getString("username"),
+                        rs.getString("email"),
+                        UserRole.valueOf(rs.getString("role")),
+                        AccountTier.valueOf(rs.getString("account_tier")),
+                        rs.getLong("storage_quota"),
+                        rs.getLong("used_storage"),
+                        rs.getInt("two_factor_enabled") == 1
+                );
+                list.add(new AdminUserProfile(profile, rs.getInt("is_enabled") == 1));
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi tải danh sách người dùng quản trị", e);
+        }
+        return list;
+    }
+
     public UserProfileResponse createUser(String username, String email, String rawPassword,
                                           UserRole role, AccountTier tier, long customQuotaBytes) {
         String id = UUID.randomUUID().toString();
@@ -360,14 +405,52 @@ public class UserRepository {
         }
     }
 
-    public void deleteUser(String userId) {
-        String sql = "DELETE FROM users WHERE id = ? AND username != 'admin'";
-        try (Connection conn = dbManager.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, userId);
-            ps.executeUpdate();
+    public void setUserEnabled(String userId, boolean enabled) {
+        try (Connection conn = dbManager.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                String role;
+                try (PreparedStatement find = conn.prepareStatement(
+                        "SELECT role FROM users WHERE id = ?")) {
+                    find.setString(1, userId);
+                    try (ResultSet rs = find.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new NetworkNodeException("USER_NOT_FOUND", "Không tìm thấy tài khoản.");
+                        }
+                        role = rs.getString("role");
+                    }
+                }
+                if (!enabled && UserRole.ADMIN.name().equals(role)) {
+                    try (PreparedStatement count = conn.prepareStatement(
+                            "SELECT COUNT(*) FROM users WHERE role = 'ADMIN' AND is_enabled = 1");
+                         ResultSet rs = count.executeQuery()) {
+                        if (rs.next() && rs.getInt(1) <= 1) {
+                            throw new NetworkNodeException(
+                                    "INVALID_REQUEST", "Không thể vô hiệu hóa quản trị viên cuối cùng đang hoạt động.");
+                        }
+                    }
+                }
+                try (PreparedStatement update = conn.prepareStatement(
+                        "UPDATE users SET is_enabled = ? WHERE id = ?")) {
+                    update.setInt(1, enabled ? 1 : 0);
+                    update.setString(2, userId);
+                    if (update.executeUpdate() != 1) {
+                        throw new NetworkNodeException("USER_NOT_FOUND", "Không tìm thấy tài khoản.");
+                    }
+                }
+                if (!enabled) {
+                    try (PreparedStatement revoke = conn.prepareStatement(
+                            "DELETE FROM user_devices WHERE user_id = ?")) {
+                        revoke.setString(1, userId);
+                    }
+                }
+                conn.commit();
+            } catch (RuntimeException | SQLException e) {
+                conn.rollback();
+                throw e;
+            }
         } catch (SQLException e) {
-            throw new RuntimeException("Lỗi xóa người dùng", e);
+            throw new RuntimeException("Lỗi cập nhật trạng thái người dùng", e);
         }
     }
 }

@@ -58,6 +58,33 @@ class RepositoryIntegrationTest {
     }
 
     @Test
+    void disablingUserRevokesSessionsAndPreventsAuthentication() {
+        var user = userRepository.createUser(
+        "disable-test", "disable-test@privatecloud.local", "password",
+        UserRole.USER, AccountTier.FREE, AccountTier.FREE.getDefaultQuotaBytes());
+        LoginRequest login = new LoginRequest("disable-test", "password", "disable-device", "Test PC", null);
+        AuthResponse authenticated = userRepository.authenticateAgent(login, "127.0.0.1");
+        assertNotNull(userRepository.findByAccessToken(authenticated.accessToken()));
+
+        userRepository.setUserEnabled(user.userId(), false);
+        assertNull(userRepository.findByAccessToken(authenticated.accessToken()));
+        assertFalse(userRepository.findAllUsersForAdmin().stream()
+        .filter(adminUser -> adminUser.profile().userId().equals(user.userId()))
+        .findFirst().orElseThrow().enabled());
+        assertThrows(NetworkNodeException.class, () -> userRepository.authenticateAgent(login, "127.0.0.1"));
+
+        userRepository.setUserEnabled(user.userId(), true);
+        assertNotNull(userRepository.authenticateAgent(login, "127.0.0.1").accessToken());
+    }
+
+    @Test
+    void lastEnabledAdministratorCannotBeDisabled() {
+        String adminId = userRepository.findAllUsers().get(0).userId();
+        assertThrows(NetworkNodeException.class, () -> userRepository.setUserEnabled(adminId, false));
+        assertTrue(userRepository.isUserEnabled(adminId));
+    }
+
+    @Test
     void testNodeSelectionAndFileVersionRecording() {
         NodeInfo smallNode = new NodeInfo("node-1", "Slave-Small", "192.168.1.11", null, 9000,
                 10_000_000L, 5_000_000L, NodeInfo.NodeStatus.ONLINE, NodeInfo.NodeRole.SLAVE, System.currentTimeMillis());
@@ -85,6 +112,24 @@ class RepositoryIntegrationTest {
         assertEquals("/file-uuid-1/v1.dat", locationOpt.get().physicalPath());
         assertEquals(adminId, itemRepository.findOwnerId("file-uuid-1").orElseThrow());
         assertTrue(itemRepository.findOwnerId("missing-item").isEmpty());
+    }
+
+    @Test
+    void staleOnlineNodeCanBeDetectedForOfflineLogging() throws Exception {
+        NodeInfo staleNode = new NodeInfo("stale-node", "Stale", "192.168.1.10", null, 9000,
+                1000L, 500L, NodeInfo.NodeStatus.ONLINE, NodeInfo.NodeRole.SLAVE, 1L);
+        nodeRepository.upsertNode(staleNode);
+        try (var conn = dbManager.getConnection();
+             var ps = conn.prepareStatement(
+                     "UPDATE storage_nodes SET last_heartbeat = 1 WHERE node_id = 'stale-node'")) {
+            ps.executeUpdate();
+        }
+
+        var staleNodes = nodeRepository.findStaleOnlineNodes(System.currentTimeMillis());
+
+        assertEquals(1, staleNodes.size());
+        assertEquals("stale-node", staleNodes.get(0).nodeId());
+        assertEquals(NodeInfo.NodeStatus.OFFLINE, staleNodes.get(0).status());
     }
 
     @Test
@@ -213,6 +258,39 @@ class RepositoryIntegrationTest {
     }
 
     @Test
+    void movingSyncedDirectoryPreservesFolderAndDescendantIdentity() {
+        String ownerId = userRepository.findAllUsers().get(0).userId();
+        String oldParentId = itemRepository.ensureSyncedDirectory(ownerId, "/Parent");
+        String sourceId = itemRepository.ensureSyncedDirectory(ownerId, "/Parent/New Folder");
+        String childId = itemRepository.ensureSyncedDirectory(ownerId, "/Parent/New Folder/Child");
+        NodeInfo node = new NodeInfo(
+                "move-directory-node", "Move Directory Node", "127.0.0.1", null, 9000,
+                10_000_000L, 10_000_000L, NodeInfo.NodeStatus.ONLINE,
+                NodeInfo.NodeRole.MASTER, System.currentTimeMillis());
+        nodeRepository.upsertNode(node);
+        FileMetadata nestedFile = new FileMetadata(
+                "inside-folder", childId, "/Parent/New Folder/Child/file.txt", "file.txt",
+                "text/plain", false, 1, 10L, "file-hash", System.currentTimeMillis(),
+                false, Collections.emptyList());
+        itemRepository.recordSyncedFileVersion(ownerId, nestedFile, node.nodeId(), "directory-device");
+        FileMetadata movedMetadata = new FileMetadata(
+                sourceId, oldParentId, "/Parent/new", "new",
+                "inode/directory", true, 1, 0L, null, System.currentTimeMillis(),
+                false, Collections.emptyList());
+
+        FileMetadata moved = itemRepository.moveSyncedDirectory(
+                ownerId, "/Parent/New Folder", movedMetadata);
+
+        assertEquals(sourceId, moved.itemId());
+        assertEquals("/Parent/new", moved.relativePath());
+        assertTrue(itemRepository.findItemByOwnerAndRelativePath(ownerId, "/Parent/New Folder").isEmpty());
+        assertEquals(childId, itemRepository.findItemByOwnerAndRelativePath(
+                ownerId, "/Parent/new/Child").orElseThrow().itemId());
+        assertEquals("inside-folder", itemRepository.findItemByOwnerAndRelativePath(
+                ownerId, "/Parent/new/Child/file.txt").orElseThrow().itemId());
+    }
+
+    @Test
     void storageReservationsPreventQuotaOvercommitAndCanBeReleased() {
         var user = userRepository.createUser(
                 "small-quota", "small-quota@privatecloud.local", "password",
@@ -222,5 +300,29 @@ class RepositoryIntegrationTest {
         itemRepository.releaseStorageReservation(firstReservation);
         String nextReservation = itemRepository.reserveStorage(user.userId(), 5L);
         itemRepository.releaseStorageReservation(nextReservation);
+    }
+
+    @Test
+    void restoringTrashChecksQuotaIncludingActiveReservations() {
+        var user = userRepository.createUser(
+                "restore-quota", "restore-quota@privatecloud.local", "password",
+                UserRole.USER, AccountTier.FREE, 1_000L);
+        NodeInfo node = new NodeInfo("restore-node", "Restore Node", "127.0.0.1", null, 9000,
+                10_000L, 10_000L, NodeInfo.NodeStatus.ONLINE, NodeInfo.NodeRole.SLAVE,
+                System.currentTimeMillis());
+        nodeRepository.upsertNode(node);
+        FileMetadata file = new FileMetadata(
+                "restore-file", null, "/restore.txt", "restore.txt", "text/plain",
+                false, 1, 800L, "restore-hash", System.currentTimeMillis(), true, Collections.emptyList());
+        itemRepository.recordSyncedFileVersion(user.userId(), file, node.nodeId(), "restore-device");
+        itemRepository.softDeleteItem(user.userId(), file.itemId());
+
+        String reservation = itemRepository.reserveStorage(user.userId(), 300L);
+        assertThrows(NetworkNodeException.class,
+                () -> itemRepository.restoreTrashItem(user.userId(), file.itemId()));
+        itemRepository.releaseStorageReservation(reservation);
+
+        itemRepository.restoreTrashItem(user.userId(), file.itemId());
+        assertTrue(itemRepository.findItemByOwner(user.userId(), file.itemId()).isPresent());
     }
 }

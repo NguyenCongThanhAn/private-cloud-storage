@@ -15,6 +15,8 @@ import java.awt.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 
 public class NodeSetupDialog extends JDialog {
 
@@ -47,6 +49,8 @@ public class NodeSetupDialog extends JDialog {
     private final JTextField masterEndpointField;
     private final JTextField adminUserField;
     private final JPasswordField adminPassField;
+    private final JCheckBox reuseMasterBindingCheck;
+    private final JLabel savedBindingHint;
 
     private final List<DiscoveredMaster> discoveredMasters = new ArrayList<>();
     private boolean setupCompleted = false;
@@ -189,14 +193,14 @@ public class NodeSetupDialog extends JDialog {
         centerPanel.add(Box.createVerticalStrut(10));
 
         // 2D. Form xác thực liên kết Slave -> Master
-        slaveAuthPanel = new JPanel(new GridLayout(2, 4, 10, 8));
+        slaveAuthPanel = new JPanel(new GridLayout(4, 2, 10, 8));
         slaveAuthPanel.setBackground(lightBg);
         slaveAuthPanel.setBorder(BorderFactory.createCompoundBorder(
                 BorderFactory.createTitledBorder("3. Xác thực tài khoản Admin trên Master (Dành cho Slave)"),
                 new EmptyBorder(6, 10, 8, 10)
         ));
         slaveAuthPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
-        slaveAuthPanel.setMaximumSize(new Dimension(Integer.MAX_VALUE, 105));
+        slaveAuthPanel.setMaximumSize(new Dimension(Integer.MAX_VALUE, 145));
 
         String initialMasterEp = config.getMasterHost().isBlank()
                 ? "127.0.0.1:9000"
@@ -205,11 +209,16 @@ public class NodeSetupDialog extends JDialog {
         masterEndpointField = new JTextField(initialMasterEp);
         adminUserField = new JTextField("admin");
         adminPassField = new JPasswordField();
+        reuseMasterBindingCheck = new JCheckBox("Dùng liên kết Master đã lưu", canReuseMasterBinding(initialMasterEp));
+        reuseMasterBindingCheck.setOpaque(false);
+        savedBindingHint = new JLabel("Không cần nhập lại mật khẩu nếu địa chỉ Master không đổi.");
+        savedBindingHint.setFont(new Font("Segoe UI", Font.ITALIC, 11));
+        savedBindingHint.setForeground(Color.GRAY);
 
         slaveAuthPanel.add(new JLabel("Master (IP:Port):"));
         slaveAuthPanel.add(masterEndpointField);
-        slaveAuthPanel.add(new JLabel("Ghi chú:"));
-        slaveAuthPanel.add(new JLabel("Hỗ trợ cả Ngrok TCP"));
+        slaveAuthPanel.add(reuseMasterBindingCheck);
+        slaveAuthPanel.add(savedBindingHint);
         slaveAuthPanel.add(new JLabel("Tài khoản Admin:"));
         slaveAuthPanel.add(adminUserField);
         slaveAuthPanel.add(new JLabel("Mật khẩu Admin:"));
@@ -252,8 +261,37 @@ public class NodeSetupDialog extends JDialog {
                 masterEndpointField.setText(m.ip() + ":" + m.port());
             }
         });
+        masterEndpointField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override
+            public void insertUpdate(DocumentEvent e) { updateSavedBindingOption(); }
+            @Override
+            public void removeUpdate(DocumentEvent e) { updateSavedBindingOption(); }
+            @Override
+            public void changedUpdate(DocumentEvent e) { updateSavedBindingOption(); }
+        });
+        reuseMasterBindingCheck.addActionListener(e -> updateCredentialControls());
         updateRoleControls();
+        updateSavedBindingOption();
         SwingUtilities.invokeLater(this::performRealLanScan);
+    }
+
+    private boolean canReuseMasterBinding(String endpoint) {
+        EndpointParser.HostPort parsed = EndpointParser.parse(endpoint, 9000);
+        return parsed != null && config.hasSavedMasterBinding(parsed.host(), parsed.port());
+    }
+
+    private void updateSavedBindingOption() {
+        boolean eligible = canReuseMasterBinding(masterEndpointField.getText().trim());
+        reuseMasterBindingCheck.setEnabled(slaveRadio.isSelected() && eligible);
+        if (!eligible) reuseMasterBindingCheck.setSelected(false);
+        updateCredentialControls();
+    }
+
+    private void updateCredentialControls() {
+        boolean credentialsRequired = slaveRadio.isSelected() && !reuseMasterBindingCheck.isSelected();
+        adminUserField.setEnabled(credentialsRequired);
+        adminPassField.setEnabled(credentialsRequired);
+        savedBindingHint.setEnabled(slaveRadio.isSelected());
     }
 
     private void updateRoleControls() {
@@ -262,6 +300,7 @@ public class NodeSetupDialog extends JDialog {
         for (Component c : slaveAuthPanel.getComponents()) {
             c.setEnabled(isSlave);
         }
+        updateSavedBindingOption();
     }
 
     private void performRealLanScan() {
@@ -320,6 +359,13 @@ public class NodeSetupDialog extends JDialog {
             EndpointParser.HostPort hp = EndpointParser.parse(endpoint, 9000);
             if (hp == null) {
                 JOptionPane.showMessageDialog(this, "Địa chỉ Master không hợp lệ (VD: 192.168.1.10:9000).", "Lỗi", JOptionPane.ERROR_MESSAGE);
+                return;
+            }
+            if (reuseMasterBindingCheck.isSelected() && canReuseMasterBinding(endpoint)) {
+                config.saveNodeBinding(
+                        NodeInfo.NodeRole.SLAVE, hp.host(), hp.port(), config.getClusterSecret());
+                setupCompleted = true;
+                dispose();
                 return;
             }
             String user = adminUserField.getText().trim();

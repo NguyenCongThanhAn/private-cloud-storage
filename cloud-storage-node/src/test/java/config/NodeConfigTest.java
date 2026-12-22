@@ -39,6 +39,10 @@ class NodeConfigTest {
         assertEquals(NodeInfo.NodeRole.SLAVE, reloaded.getRole());
         assertEquals("192.168.1.50", reloaded.getMasterHost());
         assertEquals("secret-xyz", reloaded.getClusterSecret());
+        assertTrue(reloaded.hasSavedMasterBinding("192.168.1.50", 9000));
+        assertTrue(reloaded.hasSavedMasterBinding("192.168.1.50".toUpperCase(), 9000));
+        assertFalse(reloaded.hasSavedMasterBinding("192.168.1.51", 9000));
+        assertFalse(reloaded.hasSavedMasterBinding("192.168.1.50", 9001));
         assertEquals("https://trycloudflare.com", reloaded.getTunnelWebUrl());
         assertEquals("0.tcp.ngrok.io:12345", reloaded.getTunnelTcpEndpoint());
         assertFalse(reloaded.isMasterFileStorageEnabled());

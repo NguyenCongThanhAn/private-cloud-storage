@@ -34,6 +34,7 @@ public enum PacketType {
     CHUNK_ACK((byte) 0x42),
     CHUNK_DOWNLOAD_RES((byte) 0x43),
     CHUNK_UPLOAD_ABORT((byte) 0x44),
+    ITEM_STORAGE_DELETE((byte) 0x45),
     // --- 0xFF: Báo lỗi ---
     ERROR((byte) 0xFF);
 

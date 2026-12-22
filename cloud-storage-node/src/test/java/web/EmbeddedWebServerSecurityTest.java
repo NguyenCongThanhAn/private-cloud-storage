@@ -231,6 +231,36 @@ class EmbeddedWebServerSecurityTest {
             String fileId = uploadedData.path("itemId").asText();
             assertEquals("text/plain", uploadedData.path("mimeType").asText());
 
+            HttpResponse<String> versions = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/files/" + fileId + "/versions"))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, versions.statusCode(), versions.body());
+            JsonNode versionList = mapper.readTree(versions.body()).path("data");
+            assertEquals(1, versionList.size());
+            assertEquals(1, versionList.get(0).path("versionNumber").asInt());
+            assertTrue(versionList.get(0).path("current").asBoolean());
+
+            HttpResponse<byte[]> historicalDownload = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/files/" + fileId + "/versions/1/download"))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, historicalDownload.statusCode());
+            assertArrayEquals(fileBytes, historicalDownload.body());
+
+            HttpResponse<byte[]> preview = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/files/" + fileId + "/preview"))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, preview.statusCode());
+            assertArrayEquals(fileBytes, preview.body());
+            assertTrue(preview.headers().firstValue("Content-Disposition").orElse("").startsWith("inline;"));
+            assertEquals("nosniff", preview.headers().firstValue("X-Content-Type-Options").orElse(""));
+            HttpResponse<String> unauthenticatedPreview = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/files/" + fileId + "/preview"))
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(401, unauthenticatedPreview.statusCode());
+
             long expiresAt = System.currentTimeMillis() + 24 * 60 * 60 * 1000L;
             HttpResponse<String> createdShare = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/shares"))
@@ -309,7 +339,31 @@ class EmbeddedWebServerSecurityTest {
                     .build(), HttpResponse.BodyHandlers.ofString());
             assertEquals(201, htmlUpload.statusCode(), htmlUpload.body());
             String htmlFileId = mapper.readTree(htmlUpload.body()).path("data").path("itemId").asText();
+            HttpResponse<String> activeContentPreview = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/files/" + htmlFileId + "/preview"))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(415, activeContentPreview.statusCode());
             String ownerId = users.findByAccessToken(accessToken).userId();
+            items.ensureSyncedDirectory(ownerId, "/Agent Sync Test");
+            HttpResponse<String> syncChanges = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/sync/changes?after=0"))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, syncChanges.statusCode(), syncChanges.body());
+            JsonNode syncPage = mapper.readTree(syncChanges.body()).path("data");
+            assertTrue(syncPage.path("changes").toString().contains("Agent Sync Test"));
+            long syncCursor = syncPage.path("nextCursor").asLong();
+            assertTrue(items.softDeleteSyncedItemByPath(ownerId, "/Agent Sync Test"));
+            HttpResponse<String> syncDelete = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port
+                            + "/api/v1/sync/changes?after=" + syncCursor))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, syncDelete.statusCode());
+            assertTrue(mapper.readTree(syncDelete.body()).path("data").path("changes")
+                    .toString().contains("\"TRASH\""));
+
             var link = shares.createShareLink(ownerId, htmlFileId, null, SharePermission.VIEW_ONLY, null);
             HttpResponse<String> htmlShare = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + port + "/s/" + link.shareToken()))
@@ -385,6 +439,32 @@ class EmbeddedWebServerSecurityTest {
                     .DELETE().build(), HttpResponse.BodyHandlers.ofString());
             assertEquals(200, deleted.statusCode(), deleted.body());
             assertTrue(items.findItemByOwner(ownerId, fileId).isEmpty());
+
+            HttpResponse<String> trash = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/trash"))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, trash.statusCode(), trash.body());
+            assertTrue(mapper.readTree(trash.body()).path("data").toString().contains(folderId));
+
+            HttpResponse<String> restored = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/trash/" + folderId + "/restore"))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, restored.statusCode(), restored.body());
+            assertTrue(items.findItemByOwner(ownerId, fileId).isPresent());
+
+            HttpResponse<String> deletedAgain = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/files/" + folderId))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .DELETE().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, deletedAgain.statusCode());
+            HttpResponse<String> purged = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + port + "/api/v1/trash/" + folderId))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .DELETE().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, purged.statusCode(), purged.body());
+            assertFalse(Files.exists(storage.resolvePhysicalFilePath(fileId, 1)));
         } finally {
             server.close();
             db.close();

@@ -269,6 +269,15 @@ public final class NodeConfig {
     public int getMasterTcpPort() { return masterTcpPort; }
     public String getClusterSecret() { return clusterSecret; }
     public boolean isMaster() { return role == NodeInfo.NodeRole.MASTER; }
+    public boolean hasSavedMasterBinding(String host, int port) {
+        return !isMaster()
+                && masterHost != null
+                && !masterHost.isBlank()
+                && clusterSecret != null
+                && !clusterSecret.isBlank()
+                && masterHost.equalsIgnoreCase(host)
+                && masterTcpPort == port;
+    }
     public String getTunnelWebUrl() { return tunnelWebUrl; }
     public String getTunnelTcpEndpoint() { return tunnelTcpEndpoint; }
     public boolean isTlsEnabled() { return tlsEnabled; }

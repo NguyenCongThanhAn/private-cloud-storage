@@ -8,6 +8,7 @@ import dto.auth.TwoFactorSetupResponse;
 import dto.auth.UserProfileResponse;
 import dto.share.CreateShareLinkRequest;
 import dto.share.ShareLinkResponse;
+import dto.sync.SyncChangePage;
 import exception.CloudException;
 import io.javalin.Javalin;
 import io.javalin.http.Context;
@@ -31,6 +32,9 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.eclipse.jetty.http.HttpVersion;
 import org.eclipse.jetty.server.HttpConnectionFactory;
 import org.eclipse.jetty.server.SecureRequestCustomizer;
@@ -53,6 +57,11 @@ public class EmbeddedWebServer implements AutoCloseable {
     private FirewallRepository firewallRepository;
     private WebFileService webFileService;
     private Javalin app;
+    private final ScheduledExecutorService trashPurger = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "cloud-trash-purger");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     public EmbeddedWebServer(
             NodeConfig config,
@@ -125,6 +134,15 @@ public class EmbeddedWebServer implements AutoCloseable {
             javalinConfig.routes.post("/api/v1/files/folders", this::handleCreateFolder);
             javalinConfig.routes.put("/api/v1/files/upload", this::handleUploadFile);
             javalinConfig.routes.get("/api/v1/files/{itemId}/download", this::handleDownloadFile);
+            javalinConfig.routes.get("/api/v1/files/{itemId}/versions", this::handleFileVersions);
+            javalinConfig.routes.get("/api/v1/files/{itemId}/versions/{version}/download", this::handleDownloadFileVersion);
+            javalinConfig.routes.get("/api/v1/files/{itemId}/preview", this::handlePreviewFile);
+            javalinConfig.routes.get("/api/v1/trash", this::handleListTrash);
+            javalinConfig.routes.post("/api/v1/trash/{itemId}/restore", this::handleRestoreTrashItem);
+            javalinConfig.routes.delete("/api/v1/trash/{itemId}", this::handlePermanentlyDeleteTrashItem);
+            javalinConfig.routes.get("/api/v1/sync/changes", this::handleListSyncChanges);
+            javalinConfig.routes.get("/api/v1/sync/items/{itemId}", this::handleGetSyncedItem);
+            javalinConfig.routes.delete("/api/v1/sync/items", this::handleDeleteSyncedItem);
             javalinConfig.routes.put("/api/v1/files/{itemId}", this::handleRenameFile);
             javalinConfig.routes.delete("/api/v1/files/{itemId}", this::handleDeleteFile);
             javalinConfig.routes.get("/api/v1/admin/firewall", this::handleListFirewallRules);
@@ -157,6 +175,14 @@ public class EmbeddedWebServer implements AutoCloseable {
         });
 
         this.app.start(config.getWebPort());
+        trashPurger.scheduleWithFixedDelay(() -> {
+            if (webFileService == null) return;
+            try {
+                webFileService.purgeExpiredTrash();
+            } catch (RuntimeException e) {
+                System.err.println("[Trash] Không thể dọn mục hết hạn: " + e.getMessage());
+            }
+        }, 1, 1, TimeUnit.HOURS);
         System.out.println("[Web Server] Đang chạy tại cổng " + (config.isTlsEnabled() ? "HTTPS " : "HTTP ") + config.getWebPort());
     }
 
@@ -227,6 +253,72 @@ public class EmbeddedWebServer implements AutoCloseable {
                 ctx.outputStream());
     }
 
+    private void handlePreviewFile(Context ctx) throws IOException {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        String itemId = ctx.pathParam("itemId");
+        FileMetadata metadata = webFileService.findOwnedFile(user.userId(), itemId);
+        String mimeType = metadata.mimeType() != null
+                ? metadata.mimeType() : MimeTypeUtils.detectByFileName(metadata.itemName());
+        if (!MimeTypeUtils.isPreviewable(mimeType) || isActiveContentType(mimeType)) {
+            ctx.status(415).json(ApiResponse.error(ErrorCode.PREVIEW_UNSUPPORTED));
+            return;
+        }
+        String encodedName = URLEncoder.encode(metadata.itemName(), StandardCharsets.UTF_8).replace("+", "%20");
+        ctx.header("Content-Type", mimeType);
+        ctx.header("Content-Disposition", "inline; filename*=UTF-8''" + encodedName);
+        ctx.header("Content-Length", String.valueOf(metadata.fileSize()));
+        ctx.header("X-Content-Type-Options", "nosniff");
+        ctx.header("Cache-Control", "no-store");
+        ctx.header("Content-Security-Policy", "sandbox; default-src 'none'; img-src data: blob:; media-src blob:; style-src 'unsafe-inline'");
+        webFileService.download(
+                user.userId(),
+                ctx.header("Authorization").substring(7).trim(),
+                itemId,
+                ctx.outputStream());
+    }
+
+    private void handleFileVersions(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        ctx.json(ApiResponse.ok(
+                webFileService.findOwnedFileVersions(user.userId(), ctx.pathParam("itemId"))));
+    }
+
+    private void handleDownloadFileVersion(Context ctx) throws IOException {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        int version;
+        try {
+            version = Integer.parseInt(ctx.pathParam("version"));
+        } catch (NumberFormatException e) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Phiên bản tệp không hợp lệ."));
+            return;
+        }
+        if (version <= 0) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Phiên bản tệp không hợp lệ."));
+            return;
+        }
+        FileMetadata metadata = itemRepository.findFileVersionLocation(
+                        user.userId(), ctx.pathParam("itemId"), version)
+                .map(CloudItemRepository.StoredFileLocation::metadata)
+                .orElseThrow(() -> new CloudException("FILE_NOT_FOUND", "Không tìm thấy phiên bản tệp."));
+        String encodedName = URLEncoder.encode(metadata.itemName(), StandardCharsets.UTF_8).replace("+", "%20");
+        ctx.header("Content-Type", "application/octet-stream");
+        ctx.header("Content-Disposition", "attachment; filename*=UTF-8''" + encodedName);
+        ctx.header("Content-Length", String.valueOf(metadata.fileSize()));
+        ctx.header("X-Content-Type-Options", "nosniff");
+        webFileService.download(
+                user.userId(),
+                ctx.header("Authorization").substring(7).trim(),
+                metadata.itemId(),
+                version,
+                ctx.outputStream());
+    }
+
     private void handleRenameFile(Context ctx) {
         UserProfileResponse user = requireAuthenticatedUser(ctx);
         if (user == null) return;
@@ -247,6 +339,70 @@ public class EmbeddedWebServer implements AutoCloseable {
         if (!requireFileService(ctx)) return;
         itemRepository.softDeleteItem(user.userId(), ctx.pathParam("itemId"));
         ctx.json(ApiResponse.ok("Đã chuyển vào thùng rác."));
+    }
+
+    private void handleListTrash(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        ctx.json(ApiResponse.ok(itemRepository.findTrashItems(user.userId())));
+    }
+
+    private void handleListSyncChanges(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        long after;
+        try {
+            String afterValue = ctx.queryParam("after");
+            after = afterValue == null || afterValue.isBlank() ? 0L : Long.parseLong(afterValue);
+        } catch (NumberFormatException e) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Cursor đồng bộ không hợp lệ."));
+            return;
+        }
+        if (after < 0) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Cursor đồng bộ không hợp lệ."));
+            return;
+        }
+        var changes = itemRepository.findSyncChanges(user.userId(), after, 500);
+        long nextCursor = changes.isEmpty() ? after : changes.get(changes.size() - 1).sequence();
+        ctx.json(ApiResponse.ok(new SyncChangePage(nextCursor, changes)));
+    }
+
+    private void handleDeleteSyncedItem(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        String relativePath = ctx.queryParam("path");
+        if (relativePath == null || relativePath.isBlank()) {
+            ctx.status(400).json(ApiResponse.error(ErrorCode.INVALID_REQUEST, "Thiếu đường dẫn cần xóa."));
+            return;
+        }
+        if (!itemRepository.softDeleteSyncedItemByPath(user.userId(), relativePath)) {
+            ctx.status(404).json(ApiResponse.error(ErrorCode.FILE_NOT_FOUND));
+            return;
+        }
+        ctx.json(ApiResponse.ok("Đã chuyển mục đồng bộ vào thùng rác."));
+    }
+
+    private void handleGetSyncedItem(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        FileMetadata item = itemRepository.findSyncedItemByOwner(user.userId(), ctx.pathParam("itemId"))
+                .orElseThrow(() -> new CloudException("FILE_NOT_FOUND", "Không tìm thấy mục đồng bộ."));
+        ctx.json(ApiResponse.ok(item));
+    }
+
+    private void handleRestoreTrashItem(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        itemRepository.restoreTrashItem(user.userId(), ctx.pathParam("itemId"));
+        ctx.json(ApiResponse.ok("Đã khôi phục mục."));
+    }
+
+    private void handlePermanentlyDeleteTrashItem(Context ctx) {
+        UserProfileResponse user = requireAuthenticatedUser(ctx);
+        if (user == null) return;
+        if (!requireFileService(ctx)) return;
+        webFileService.permanentlyDeleteTrashItem(user.userId(), ctx.pathParam("itemId"));
+        ctx.json(ApiResponse.ok("Đã xóa vĩnh viễn mục."));
     }
 
     private boolean requireFileService(Context ctx) {
@@ -272,6 +428,7 @@ public class EmbeddedWebServer implements AutoCloseable {
         return "text/html".equalsIgnoreCase(mimeType)
                 || "application/xhtml+xml".equalsIgnoreCase(mimeType)
                 || "image/svg+xml".equalsIgnoreCase(mimeType)
+                || "text/css".equalsIgnoreCase(mimeType)
                 || "text/javascript".equalsIgnoreCase(mimeType)
                 || "application/javascript".equalsIgnoreCase(mimeType)
                 || "application/xml".equalsIgnoreCase(mimeType)
@@ -584,6 +741,7 @@ public class EmbeddedWebServer implements AutoCloseable {
 
     @Override
     public void close() {
+        trashPurger.shutdownNow();
         if (app != null) {
             app.stop();
         }

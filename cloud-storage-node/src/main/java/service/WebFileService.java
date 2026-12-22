@@ -26,10 +26,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
+import java.util.List;
 import java.util.UUID;
 import java.util.HexFormat;
 
@@ -181,10 +183,22 @@ public final class WebFileService {
             String itemId,
             OutputStream output
     ) throws IOException {
+        download(ownerId, accessToken, itemId, null, output);
+    }
+
+    public void download(
+            String ownerId,
+            String accessToken,
+            String itemId,
+            Integer versionNumber,
+            OutputStream output
+    ) throws IOException {
         if (itemRepository.findOwnerId(itemId).filter(ownerId::equals).isEmpty()) {
             throw new NetworkNodeException("FILE_NOT_FOUND", "Không tìm thấy tệp tin.");
         }
-        CloudItemRepository.StoredFileLocation location = itemRepository.findFileLocation(itemId)
+        CloudItemRepository.StoredFileLocation location = (versionNumber == null
+                ? itemRepository.findFileLocation(itemId)
+                : itemRepository.findFileVersionLocation(ownerId, itemId, versionNumber))
                 .orElseThrow(() -> new NetworkNodeException("FILE_NOT_FOUND", "Không tìm thấy dữ liệu tệp tin."));
         FileMetadata metadata = location.metadata();
         if (metadata.directory()) {
@@ -206,6 +220,61 @@ public final class WebFileService {
         if (metadata.fileHash() != null && !metadata.fileHash().isBlank()
                 && !metadata.fileHash().equalsIgnoreCase(downloadedHash)) {
             throw new StorageException("CORRUPTED_CHUNK", "Tệp tải xuống không khớp mã SHA-256 đã lưu.");
+        }
+    }
+
+    public List<CloudItemRepository.FileVersionInfo> findOwnedFileVersions(String ownerId, String itemId) {
+        if (itemRepository.findOwnerId(itemId).filter(ownerId::equals).isEmpty()) {
+            throw new NetworkNodeException("FILE_NOT_FOUND", "Không tìm thấy tệp tin.");
+        }
+        return itemRepository.findFileVersions(ownerId, itemId);
+    }
+
+    public void permanentlyDeleteTrashItem(String ownerId, String itemId) {
+        if (itemRepository.findTrashItems(ownerId).stream()
+                .noneMatch(item -> item.metadata().itemId().equals(itemId))) {
+            throw new NetworkNodeException("FILE_NOT_FOUND", "Không tìm thấy mục trong thùng rác.");
+        }
+        deleteStoredTrashData(ownerId, itemId);
+        itemRepository.permanentlyDeleteTrashItem(ownerId, itemId);
+    }
+
+    public void purgeExpiredTrash() {
+        long retention = java.time.Duration.ofDays(90).toMillis();
+        long cutoff = System.currentTimeMillis() - retention;
+        for (CloudItemRepository.ExpiredTrashItem item : itemRepository.findExpiredTrashItems(cutoff)) {
+            deleteStoredTrashData(item.ownerId(), item.itemId());
+            itemRepository.permanentlyDeleteTrashItem(item.ownerId(), item.itemId());
+        }
+    }
+
+    private void deleteStoredTrashData(String ownerId, String itemId) {
+        for (CloudItemRepository.TrashStorageTarget target
+                : itemRepository.findTrashStorageTargets(ownerId, itemId)) {
+            if (config.getNodeId().equals(target.storageNode().nodeId())) {
+                if (!localStorage.deleteItemStorage(target.itemId())) {
+                    throw new StorageException("CHUNK_WRITE_ERROR", "Không thể xóa dữ liệu tệp trên node hiện tại.");
+                }
+                continue;
+            }
+            try (Socket socket = connect(target.storageNode());
+                 OutputStream output = socket.getOutputStream();
+                 InputStream input = socket.getInputStream()) {
+                socket.setSoTimeout(15_000);
+                performClusterHandshake(output, input);
+                BinaryPacketCodec.writeFrame(
+                        output,
+                        PacketType.ITEM_STORAGE_DELETE,
+                        BinaryPacketCodec.FLAG_NONE,
+                        target.itemId().getBytes(StandardCharsets.UTF_8));
+                BinaryPacketCodec.BinaryFrame response = BinaryPacketCodec.readFrame(input);
+                if (response.type() != PacketType.CHUNK_ACK
+                        || !BinarySerializer.decodeChunkAck(response.payload()).success()) {
+                    throw new StorageException("CHUNK_WRITE_ERROR", "Storage node từ chối xóa dữ liệu tệp.");
+                }
+            } catch (IOException e) {
+                throw new StorageException("NODE_OFFLINE", "Không thể xóa dữ liệu trên storage node.", e);
+            }
         }
     }
 
