@@ -55,7 +55,7 @@ public class AgentEngine implements AutoCloseable {
         this.networkClient = new AgentNetworkClient(config);
         this.networkClient.setCloudChangeListener(this::suppressCloudAppliedPath);
 
-        this.syncWorkerPool = Executors.newFixedThreadPool(2, r -> {
+        this.syncWorkerPool = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "cloud-agent-sync-worker");
             t.setDaemon(true);
             return t;

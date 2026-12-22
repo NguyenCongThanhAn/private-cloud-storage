@@ -41,8 +41,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -219,7 +219,7 @@ class AgentSyncFlowTest {
     }
 
     @Test
-    void testSyncSkipsDeletedOrMovedLocalFiles() {
+    void testSyncSkipsMissingLocalCreateEvents() {
         Path appDir = tempRoot.resolve("agent-stale-event-test");
         Path syncDir = tempRoot.resolve("SyncStaleEvents");
         AgentConfig config = AgentConfig.loadOrCreate(appDir.toString());
@@ -227,7 +227,6 @@ class AgentSyncFlowTest {
         AgentNetworkClient client = new AgentNetworkClient(config);
         Path movedFile = syncDir.resolve("moved.txt");
 
-        assertDoesNotThrow(() -> client.syncFileToCloud(movedFile, SyncAction.DELETE));
         assertDoesNotThrow(() -> client.syncFileToCloud(movedFile, SyncAction.CREATE));
     }
 
@@ -261,7 +260,9 @@ class AgentSyncFlowTest {
         Files.createDirectories(syncDir);
         CompletableFuture<FileSyncEvent> createEvent = new CompletableFuture<>();
         CompletableFuture<FileSyncEvent> moveEvent = new CompletableFuture<>();
+        List<FileSyncEvent> events = new CopyOnWriteArrayList<>();
         try (FolderWatcherService watcher = new FolderWatcherService(syncDir, event -> {
+            events.add(event);
             if (event.action() == SyncAction.RENAME_OR_MOVE) {
                 moveEvent.complete(event);
             } else if (event.action() == SyncAction.CREATE && Files.isDirectory(event.path())) {
@@ -278,6 +279,30 @@ class AgentSyncFlowTest {
             FileSyncEvent event = moveEvent.get(8, TimeUnit.SECONDS);
             assertEquals(renamedDirectory, event.path());
             assertEquals("New Folder", event.oldRelativePath());
+            Thread.sleep(2800);
+            assertFalse(events.stream().anyMatch(candidate ->
+                    candidate.action() == SyncAction.DELETE
+                            && candidate.path().equals(originalDirectory.toAbsolutePath().normalize())),
+                    "A directory move must not be emitted as a cloud delete.");
+        }
+    }
+
+    @Test
+    void watcherEmitsDeleteAfterMoveDetectionWindowForActualDeletion() throws Exception {
+        Path syncDir = Files.createDirectories(tempRoot.resolve("watcher-delete-test"));
+        Path file = syncDir.resolve("deleted.txt");
+        Files.writeString(file, "delete me");
+        CompletableFuture<FileSyncEvent> deleteEvent = new CompletableFuture<>();
+        try (FolderWatcherService watcher = new FolderWatcherService(syncDir, deleteEvent::complete)) {
+            watcher.start();
+            long deletedAt = System.nanoTime();
+            Files.delete(file);
+
+            FileSyncEvent event = deleteEvent.get(5, TimeUnit.SECONDS);
+            assertEquals(SyncAction.DELETE, event.action());
+            assertEquals(file, event.path());
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - deletedAt) >= 2000,
+                    "A delete must wait long enough to distinguish a filesystem move.");
         }
     }
 

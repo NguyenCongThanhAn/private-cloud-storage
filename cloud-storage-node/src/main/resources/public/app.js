@@ -534,6 +534,7 @@
   document.querySelector("#refresh-shares").addEventListener("click", loadShares);
   document.querySelector("#refresh-trash").addEventListener("click", loadTrash);
   document.querySelector("#preview-close").addEventListener("click", () => previewDialog.close());
+  document.querySelector("#versions-close").addEventListener("click", () => versionsDialog.close());
   previewDialog.addEventListener("close", () => {
     previewFrame.removeAttribute("src");
     if (previewUrl) URL.revokeObjectURL(previewUrl);

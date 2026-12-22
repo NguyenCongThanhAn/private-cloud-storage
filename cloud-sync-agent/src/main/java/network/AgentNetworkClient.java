@@ -372,16 +372,20 @@ public class AgentNetworkClient {
         while (true) {
             SyncChangePage page = fetchSyncChanges(nextCursor);
             if (page.changes().isEmpty()) break;
+            long pageStartCursor = nextCursor;
             for (SyncChange change : page.changes()) {
                 String relativePath = change.metadata().relativePath();
                 cloudPaths.add(pathKey(relativePath));
                 applyCloudChange(change, beforeLocalChange);
+                if (change.sequence() > nextCursor) {
+                    nextCursor = change.sequence();
+                    config.saveSyncCursor(nextCursor);
+                }
             }
-            if (page.nextCursor() <= nextCursor) {
-                throw new NetworkNodeException("SYNC_CURSOR_ERROR", "Cursor đồng bộ Cloud không tiến về phía trước.");
+            if (page.nextCursor() <= pageStartCursor) {
+                throw new NetworkNodeException(
+                        "SYNC_CURSOR_ERROR", "Cursor đồng bộ Cloud không tiến về phía trước.");
             }
-            nextCursor = page.nextCursor();
-            config.saveSyncCursor(nextCursor);
         }
         return cloudPaths;
     }
@@ -502,7 +506,7 @@ public class AgentNetworkClient {
             switch (change.action()) {
                 case "TRASH" -> {
                     beforeLocalChange.accept(target);
-                    if (!metadata.directory() && Files.exists(target)) {
+                    if (Files.exists(target)) {
                         Files.createDirectories(localTrash.getParent());
                         movePath(target, localTrash);
                     }
@@ -510,18 +514,21 @@ public class AgentNetworkClient {
                 }
                 case "PURGE" -> {
                     beforeLocalChange.accept(target);
-                    if (metadata.directory()) {
-                        Files.deleteIfExists(target);
-                    } else {
-                        Files.deleteIfExists(target);
-                    }
+                    deleteTree(target);
                     deleteTree(localTrash);
                     syncState.removePathAndDescendants(metadata.relativePath());
                 }
                 case "UPSERT", "RESTORE" -> {
                     beforeLocalChange.accept(target);
                     if (metadata.directory()) {
-                        Files.createDirectories(target);
+                        if (Files.exists(localTrash) && !Files.exists(target)) {
+                            Path parent = target.getParent();
+                            if (parent == null) throw new IOException("Đường dẫn đồng bộ không có thư mục cha.");
+                            Files.createDirectories(parent);
+                            movePath(localTrash, target);
+                        } else {
+                            Files.createDirectories(target);
+                        }
                         syncState.record(metadata.relativePath(), metadata.itemId(), null,
                                 metadata.versionNumber(), true);
                         return;
@@ -555,7 +562,8 @@ public class AgentNetworkClient {
             }
         } catch (IOException e) {
             throw new NetworkNodeException("SYNC_APPLY_FAILED",
-                    "Không thể áp dụng thay đổi Cloud cho " + metadata.relativePath(), e);
+                    "Không thể áp dụng thay đổi Cloud cho " + metadata.relativePath()
+                            + ": " + e.getMessage(), e);
         }
     }
 
