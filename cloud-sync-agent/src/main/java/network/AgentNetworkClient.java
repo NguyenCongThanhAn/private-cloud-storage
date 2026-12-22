@@ -252,6 +252,10 @@ public class AgentNetworkClient {
      * 3. Quy trình đồng bộ trọn vẹn 1 tệp tin từ máy Agent lên Cloud
      */
     public void syncFileToCloud(Path localFilePath, SyncAction action) {
+        syncFileToCloud(localFilePath, action, null);
+    }
+
+    public void syncFileToCloud(Path localFilePath, SyncAction action, String oldRelativePath) {
         if (action == SyncAction.DELETE) {
             System.out.println("[Sync] Bỏ qua sự kiện xóa cục bộ (chưa đồng bộ thao tác xóa lên Cloud): " + localFilePath);
             return;
@@ -272,9 +276,11 @@ public class AgentNetworkClient {
             }
             throw e;
         }
-        SyncCheckResponse syncPlan = requestSyncPlanFromMaster(master, metadata, action);
+        SyncCheckResponse syncPlan = requestSyncPlanFromMaster(master, metadata, action, oldRelativePath);
         if (syncPlan.requiredAction() == SyncAction.NO_ACTION) {
-            System.out.println("[Sync] Tệp tin đã đồng bộ sẵn (trùng Hash): " + metadata.relativePath());
+            System.out.println(action == SyncAction.RENAME_OR_MOVE
+                    ? "[Sync] Đã cập nhật vị trí tệp trên Cloud: " + metadata.relativePath()
+                    : "[Sync] Tệp tin đã đồng bộ sẵn (trùng Hash): " + metadata.relativePath());
             return;
         }
         if (syncPlan.requiredAction() == SyncAction.UPLOAD_REQUIRED && !metadata.directory()) {
@@ -325,12 +331,17 @@ public class AgentNetworkClient {
         }
     }
 
-    private SyncCheckResponse requestSyncPlanFromMaster(HostPort master, FileMetadata metadata, SyncAction action) {
+    private SyncCheckResponse requestSyncPlanFromMaster(
+            HostPort master,
+            FileMetadata metadata,
+            SyncAction action,
+            String oldRelativePath
+    ) {
         try (Socket socket = config.createTcpClientSocket(master.host(), master.port()); OutputStream out = socket.getOutputStream(); InputStream in = socket.getInputStream()) {
             socket.setSoTimeout(15_000);
             socket.setTcpNoDelay(true);
             performHandshake(out, in);
-            SyncCheckRequest syncReq = new SyncCheckRequest(config.getDeviceId(), action, null, null, metadata);
+            SyncCheckRequest syncReq = new SyncCheckRequest(config.getDeviceId(), action, oldRelativePath, null, metadata);
             PacketSender.sendSyncCheckReq(out, syncReq);
             BinaryPacketCodec.BinaryFrame resFrame = BinaryPacketCodec.readFrame(in);
             if (resFrame.type() == PacketType.ERROR) {

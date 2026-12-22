@@ -23,6 +23,8 @@ import protocol.binary.BinarySerializer;
 import protocol.binary.PacketSender;
 import protocol.binary.PacketType;
 import service.AgentEngine;
+import watcher.FileSyncEvent;
+import watcher.FolderWatcherService;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -35,6 +37,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -207,6 +210,30 @@ class AgentSyncFlowTest {
 
         assertDoesNotThrow(() -> client.syncFileToCloud(movedFile, SyncAction.DELETE));
         assertDoesNotThrow(() -> client.syncFileToCloud(movedFile, SyncAction.CREATE));
+    }
+
+    @Test
+    void watcherPairsSameFileKeyDeleteAndCreateAsMove() throws Exception {
+        Path syncDir = tempRoot.resolve("watcher-move-test");
+        Path destinationDir = Files.createDirectories(syncDir.resolve("nested"));
+        Path originalFile = syncDir.resolve("testcode.cpp");
+        Path movedFile = destinationDir.resolve("testcode.cpp");
+        Files.writeString(originalFile, "same local file");
+
+        CompletableFuture<FileSyncEvent> eventFuture = new CompletableFuture<>();
+        try (FolderWatcherService watcher = new FolderWatcherService(syncDir, event -> {
+            if (event.action() == SyncAction.RENAME_OR_MOVE) {
+                eventFuture.complete(event);
+            }
+        })) {
+            watcher.start();
+            Files.move(originalFile, movedFile, StandardCopyOption.ATOMIC_MOVE);
+
+            FileSyncEvent event = eventFuture.get(8, TimeUnit.SECONDS);
+            assertEquals(movedFile, event.path());
+            assertEquals(SyncAction.RENAME_OR_MOVE, event.action());
+            assertEquals("testcode.cpp", event.oldRelativePath());
+        }
     }
 
     @Test

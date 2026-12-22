@@ -3,6 +3,7 @@ package service;
 import config.AgentConfig;
 import model.SyncAction;
 import network.AgentNetworkClient;
+import watcher.FileSyncEvent;
 import watcher.FolderWatcherService;
 
 import java.nio.file.Path;
@@ -78,13 +79,15 @@ public class AgentEngine implements AutoCloseable {
         start();
     }
 
-    private void enqueueSyncTask(Path filePath, SyncAction action) {
+    private void enqueueSyncTask(FileSyncEvent event) {
+        Path filePath = event.path();
+        SyncAction action = event.action();
         activeTasks.incrementAndGet();
         updateState(SyncState.SYNCING, "Đang xử lý: " + filePath.getFileName());
 
         syncWorkerPool.submit(() -> {
             try {
-                networkClient.syncFileToCloud(filePath, action);
+                networkClient.syncFileToCloud(filePath, action, event.oldRelativePath());
                 if (activeTasks.decrementAndGet() == 0 && !watcherService.isPaused()) {
                     updateState(SyncState.IDLE, "Đã đồng bộ xong: " + filePath.getFileName());
                 }

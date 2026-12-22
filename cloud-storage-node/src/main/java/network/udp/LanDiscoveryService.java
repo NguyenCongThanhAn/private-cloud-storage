@@ -40,6 +40,9 @@ public class LanDiscoveryService implements AutoCloseable {
             } catch (SocketException bindEx) {
                 // Fallback sang cổng ngẫu nhiên nếu cổng 8888 đang bị tiến trình khác trên cùng máy chiếm
                 this.socket.bind(new InetSocketAddress(0));
+                System.err.printf("[UDP Discovery] Cổng cấu hình %d đang bận; đang nghe tạm trên cổng %d, "
+                                + "thiết bị khác không thể dò node này bằng broadcast tới cổng cấu hình.%n",
+                        config.getUdpDiscoveryPort(), this.socket.getLocalPort());
             }
             this.socket.setBroadcast(true);
             this.running = true;
@@ -52,6 +55,10 @@ public class LanDiscoveryService implements AutoCloseable {
         } catch (SocketException e) {
             throw new RuntimeException("Không thể khởi tạo UDP Discovery Socket", e);
         }
+    }
+
+    public int getListeningPort() {
+        return socket == null ? -1 : socket.getLocalPort();
     }
 
     private void listenLoop() {

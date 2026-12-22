@@ -2,6 +2,7 @@ package service;
 
 import config.NodeConfig;
 import model.NodeInfo;
+import network.udp.LanDiscoveryService;
 import network.upnp.PortForwardingService;
 import protocol.CloudConstants;
 import repository.CloudItemRepository;
@@ -34,6 +35,7 @@ public class MasterCoordinator implements AutoCloseable {
     private FirewallRepository firewallRepository;
     private WebFileService webFileService;
     private EmbeddedWebServer webServer;
+    private LanDiscoveryService discoveryService;
     private ScheduledExecutorService healthMonitorExecutor;
 
     public MasterCoordinator(NodeConfig config, Consumer<String> logger) {
@@ -81,6 +83,9 @@ public class MasterCoordinator implements AutoCloseable {
         }
 
         nodeRepository.upsertNode(selfInfo);
+        this.discoveryService = new LanDiscoveryService(config, null);
+        this.discoveryService.start();
+        logger.accept("[Master] Đã bật phản hồi dò tìm LAN qua UDP " + discoveryService.getListeningPort() + ".");
         startClusterHealthMonitor();
     }
 
@@ -138,6 +143,7 @@ public class MasterCoordinator implements AutoCloseable {
     @Override
     public void close() {
         if (healthMonitorExecutor != null) healthMonitorExecutor.shutdownNow();
+        if (discoveryService != null) discoveryService.close();
         if (webServer != null) webServer.close();
         if (dbManager != null) dbManager.close();
         logger.accept("[Master] Đã đóng Database và Web Server.");

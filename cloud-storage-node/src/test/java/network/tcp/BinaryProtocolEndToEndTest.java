@@ -160,6 +160,38 @@ class BinaryProtocolEndToEndTest {
             assertEquals("test.txt", itemRepository.findItemsByOwner(
                     authRes.profile().userId(), null, true).get(0).itemName());
             assertTrue(itemRepository.findFileLocation(syncRes.itemId()).isPresent());
+
+            FileMetadata movedMetadata = new FileMetadata(
+                    null, null, "/Moved/test.txt", "test.txt",
+                    fileMeta.mimeType(), false, 1, fileMeta.fileSize(), fileMeta.fileHash(),
+                    fileMeta.lastModified(), false, fileMeta.chunks());
+            PacketSender.sendSyncCheckReq(out, new SyncCheckRequest(
+                    "dev-e2e-01", SyncAction.RENAME_OR_MOVE, "/test.txt", null, movedMetadata));
+            BinaryPacketCodec.BinaryFrame moveFrame = BinaryPacketCodec.readFrame(in);
+            assertEquals(PacketType.SYNC_CHECK_RES, moveFrame.type());
+            SyncCheckResponse moveRes = BinarySerializer.decodeSyncCheckRes(moveFrame.payload());
+            assertEquals(SyncAction.NO_ACTION, moveRes.requiredAction());
+            assertEquals(syncRes.itemId(), moveRes.itemId());
+            assertTrue(itemRepository.findItemByOwnerAndRelativePath(
+                    authRes.profile().userId(), "/test.txt").isEmpty());
+            assertEquals(syncRes.itemId(), itemRepository.findItemByOwnerAndRelativePath(
+                    authRes.profile().userId(), "/Moved/test.txt").orElseThrow().itemId());
+
+            FileMetadata movedAgainMetadata = new FileMetadata(
+                    null, null, "/MovedAgain/test.txt", "test.txt",
+                    fileMeta.mimeType(), false, 1, fileMeta.fileSize(), fileMeta.fileHash(),
+                    fileMeta.lastModified(), false, fileMeta.chunks());
+            PacketSender.sendSyncCheckReq(out, new SyncCheckRequest(
+                    "dev-e2e-01", SyncAction.RENAME_OR_MOVE, null, null, movedAgainMetadata));
+            BinaryPacketCodec.BinaryFrame moveAgainFrame = BinaryPacketCodec.readFrame(in);
+            assertEquals(PacketType.SYNC_CHECK_RES, moveAgainFrame.type());
+            SyncCheckResponse moveAgainRes = BinarySerializer.decodeSyncCheckRes(moveAgainFrame.payload());
+            assertEquals(SyncAction.NO_ACTION, moveAgainRes.requiredAction());
+            assertEquals(syncRes.itemId(), moveAgainRes.itemId());
+            assertTrue(itemRepository.findItemByOwnerAndRelativePath(
+                    authRes.profile().userId(), "/Moved/test.txt").isEmpty());
+            assertEquals(syncRes.itemId(), itemRepository.findItemByOwnerAndRelativePath(
+                    authRes.profile().userId(), "/MovedAgain/test.txt").orElseThrow().itemId());
         }
     }
 }

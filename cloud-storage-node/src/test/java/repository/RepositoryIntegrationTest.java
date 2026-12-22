@@ -183,6 +183,36 @@ class RepositoryIntegrationTest {
     }
 
     @Test
+    void movingSyncedFilePreservesItemAndVersionIdentity() {
+        String ownerId = userRepository.findAllUsers().get(0).userId();
+        String oldParentId = itemRepository.ensureSyncedDirectory(ownerId, "/Source");
+        String newParentId = itemRepository.ensureSyncedDirectory(ownerId, "/Archive");
+        NodeInfo node = new NodeInfo(
+                "move-sync-node", "Move Sync Node", "127.0.0.1", null, 9000,
+                10_000_000L, 10_000_000L, NodeInfo.NodeStatus.ONLINE,
+                NodeInfo.NodeRole.MASTER, System.currentTimeMillis());
+        nodeRepository.upsertNode(node);
+        FileMetadata original = new FileMetadata(
+                "moved-file", oldParentId, "/Source/testcode.cpp", "testcode.cpp",
+                "text/x-c++src", false, 2, 123L, "same-hash", System.currentTimeMillis(),
+                false, Collections.emptyList());
+        itemRepository.recordSyncedFileVersion(ownerId, original, node.nodeId(), "agent-device");
+        FileMetadata movedMetadata = new FileMetadata(
+                null, newParentId, "/Archive/testcode.cpp", "testcode.cpp",
+                "text/x-c++src", false, 1, 123L, "same-hash", System.currentTimeMillis(),
+                false, Collections.emptyList());
+
+        FileMetadata moved = itemRepository.moveSyncedFile(
+                ownerId, "agent-device", "/Source/testcode.cpp", movedMetadata);
+
+        assertEquals("moved-file", moved.itemId());
+        assertEquals(2, moved.versionNumber());
+        assertTrue(itemRepository.findItemByOwnerAndRelativePath(ownerId, "/Source/testcode.cpp").isEmpty());
+        assertEquals("moved-file",
+                itemRepository.findItemByOwnerAndRelativePath(ownerId, "/Archive/testcode.cpp").orElseThrow().itemId());
+    }
+
+    @Test
     void storageReservationsPreventQuotaOvercommitAndCanBeReleased() {
         var user = userRepository.createUser(
                 "small-quota", "small-quota@privatecloud.local", "password",

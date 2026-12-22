@@ -24,7 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 public class FolderWatcherService implements AutoCloseable {
 
@@ -37,18 +37,31 @@ public class FolderWatcherService implements AutoCloseable {
     );
 
     private final Path rootDir;
-    private final BiConsumer<Path, SyncAction> onFileEventReady; // Callback báo cho AgentEngine xử lý đồng bộ
+    private final Consumer<FileSyncEvent> onFileEventReady;
 
     private WatchService watchService;
     private final Map<WatchKey, Path> keyToDirMap = new ConcurrentHashMap<>();
     private final Map<Path, ScheduledFuture<?>> pendingTasks = new ConcurrentHashMap<>();
+    private final Map<Path, String> pendingMoveOrigins = new ConcurrentHashMap<>();
+    private final Map<Path, Object> fileKeysByPath = new ConcurrentHashMap<>();
+    private final Set<Path> knownFilePaths = ConcurrentHashMap.newKeySet();
+    private final Map<Path, PendingMove> pendingMovePaths = new ConcurrentHashMap<>();
     private final ScheduledExecutorService debounceScheduler;
 
     private volatile boolean running = false;
     private volatile boolean paused = false;
     private Thread watcherThread;
 
-    public FolderWatcherService(Path rootDir, BiConsumer<Path, SyncAction> onFileEventReady) {
+    private static final class PendingMove {
+        private final Object fileKey;
+        private ScheduledFuture<?> expiration;
+
+        private PendingMove(Object fileKey) {
+            this.fileKey = fileKey;
+        }
+    }
+
+    public FolderWatcherService(Path rootDir, Consumer<FileSyncEvent> onFileEventReady) {
         this.rootDir = rootDir.toAbsolutePath().normalize();
         this.onFileEventReady = onFileEventReady;
         this.debounceScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -89,7 +102,15 @@ public class FolderWatcherService implements AutoCloseable {
                 if (shouldIgnore(dir)) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
+                rememberFileKey(dir, attrs);
                 registerSingleDirectory(dir);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                rememberFileKey(file, attrs);
+                knownFilePaths.add(file.toAbsolutePath().normalize());
                 return FileVisitResult.CONTINUE;
             }
 
@@ -146,6 +167,13 @@ public class FolderWatcherService implements AutoCloseable {
                     continue;
                 }
 
+                String oldRelativePath = null;
+                if (kind == StandardWatchEventKinds.ENTRY_DELETE) {
+                    rememberPendingMove(childPath);
+                } else if (kind == StandardWatchEventKinds.ENTRY_CREATE) {
+                    oldRelativePath = findMovedFromPath(childPath);
+                }
+
                 // Nếu vừa tạo thư mục mới -> Đăng ký theo dõi đệ quy thư mục đó nếu chưa vượt quá 15 cấp
                 if (kind == StandardWatchEventKinds.ENTRY_CREATE && Files.isDirectory(childPath, LinkOption.NOFOLLOW_LINKS)) {
                     int depth = rootDir.relativize(childPath).getNameCount();
@@ -159,7 +187,11 @@ public class FolderWatcherService implements AutoCloseable {
 
                 if (!paused) {
                     SyncAction action = mapEventKindToSyncAction(kind);
-                    scheduleDebouncedEvent(childPath, action);
+                    if (oldRelativePath != null
+                            || (kind == StandardWatchEventKinds.ENTRY_CREATE && !pendingMovePaths.isEmpty())) {
+                        action = SyncAction.RENAME_OR_MOVE;
+                    }
+                    scheduleDebouncedEvent(childPath, action, oldRelativePath);
                 }
             }
 
@@ -176,7 +208,17 @@ public class FolderWatcherService implements AutoCloseable {
     /**
      * Gom nhóm các sự kiện liên tiếp trên cùng 1 file và chờ 1.5 giây để file ghi xong hoàn toàn
      */
-    private void scheduleDebouncedEvent(Path filePath, SyncAction action) {
+    private void scheduleDebouncedEvent(Path filePath, SyncAction action, String oldRelativePath) {
+        if (oldRelativePath != null) {
+            pendingMoveOrigins.put(filePath, oldRelativePath);
+        } else {
+            oldRelativePath = pendingMoveOrigins.get(filePath);
+        }
+        if (oldRelativePath != null) {
+            action = SyncAction.RENAME_OR_MOVE;
+        }
+        SyncAction scheduledAction = action;
+        String scheduledOldRelativePath = oldRelativePath;
         ScheduledFuture<?> existingTask = pendingTasks.get(filePath);
         if (existingTask != null && !existingTask.isDone()) {
             existingTask.cancel(false);
@@ -185,26 +227,89 @@ public class FolderWatcherService implements AutoCloseable {
         ScheduledFuture<?> newTask = debounceScheduler.schedule(() -> {
             pendingTasks.remove(filePath);
 
-            if (action != SyncAction.DELETE && !Files.exists(filePath)) {
+            if (scheduledAction != SyncAction.DELETE && !Files.exists(filePath)) {
+                pendingMoveOrigins.remove(filePath);
                 System.out.println("[Watcher] Bỏ qua tệp đã bị di chuyển hoặc xóa trước khi đồng bộ: " + filePath);
                 return;
             }
 
             // Kiểm tra xem file còn đang bị tiến trình khác khóa ghi (file lock) hay không
-            if (action != SyncAction.DELETE && !Files.isDirectory(filePath)) {
+            if (scheduledAction != SyncAction.DELETE && !Files.isDirectory(filePath)) {
                 if (!isFileReady(filePath)) {
                     // Nếu file vẫn đang được copy/ghi dở -> Hoãn thêm 1.5 giây nữa
-                    scheduleDebouncedEvent(filePath, action);
+                    scheduleDebouncedEvent(filePath, scheduledAction, scheduledOldRelativePath);
                     return;
                 }
             }
 
             if (onFileEventReady != null) {
-                onFileEventReady.accept(filePath, action);
+                onFileEventReady.accept(new FileSyncEvent(filePath, scheduledAction, scheduledOldRelativePath));
             }
+            pendingMoveOrigins.remove(filePath);
         }, DEBOUNCE_DELAY_MS, TimeUnit.MILLISECONDS);
 
         pendingTasks.put(filePath, newTask);
+    }
+
+    private void rememberFileKey(Path path, BasicFileAttributes attributes) {
+        if (!attributes.isDirectory()) {
+            knownFilePaths.add(path.toAbsolutePath().normalize());
+        }
+        Object fileKey = attributes.fileKey();
+        if (fileKey == null || attributes.isDirectory()) {
+            return;
+        }
+        Path normalized = path.toAbsolutePath().normalize();
+        fileKeysByPath.put(normalized, fileKey);
+    }
+
+    private void rememberPendingMove(Path deletedPath) {
+        Path normalized = deletedPath.toAbsolutePath().normalize();
+        if (!knownFilePaths.remove(normalized)) {
+            return;
+        }
+        Object fileKey = fileKeysByPath.remove(normalized);
+        PendingMove pendingMove = new PendingMove(fileKey);
+        PendingMove replaced = pendingMovePaths.put(normalized, pendingMove);
+        if (replaced != null && replaced.expiration != null) {
+            replaced.expiration.cancel(false);
+        }
+        ScheduledFuture<?> expiration = debounceScheduler.schedule(() -> {
+            pendingMovePaths.remove(normalized, pendingMove);
+        }, 10, TimeUnit.SECONDS);
+        pendingMove.expiration = expiration;
+    }
+
+    private String findMovedFromPath(Path createdPath) {
+        try {
+            BasicFileAttributes attributes = Files.readAttributes(createdPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attributes.isDirectory()) {
+                return null;
+            }
+            Object fileKey = attributes.fileKey();
+            rememberFileKey(createdPath, attributes);
+            Path oldPath = pendingMovePaths.entrySet().stream()
+                    .filter(entry -> fileKey != null && fileKey.equals(entry.getValue().fileKey))
+                    .map(Map.Entry::getKey)
+                    .findFirst()
+                    .orElse(null);
+            if (oldPath == null && pendingMovePaths.size() == 1) {
+                oldPath = pendingMovePaths.keySet().iterator().next();
+            }
+            if (oldPath == null) {
+                return null;
+            }
+            PendingMove pendingMove = pendingMovePaths.remove(oldPath);
+            if (pendingMove != null && pendingMove.expiration != null) {
+                pendingMove.expiration.cancel(false);
+            }
+            if (oldPath.equals(createdPath)) {
+                return null;
+            }
+            return rootDir.relativize(oldPath).toString().replace('\\', '/');
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     /**

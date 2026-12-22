@@ -347,6 +347,24 @@ public class NodePacketDispatcher implements PacketDispatcher {
             itemRepository.ensureSyncedDirectory(user.userId(), meta.relativePath());
             return syncCheckResponse(SyncAction.NO_ACTION, null, 0, null, List.of(), null);
         }
+        if (req.action() == SyncAction.RENAME_OR_MOVE) {
+            if (itemRepository == null) {
+                throw new NetworkNodeException("INTERNAL_ERROR", "Dịch vụ metadata chưa sẵn sàng.");
+            }
+            FileMetadata oldItem = req.oldRelativePath() == null || req.oldRelativePath().isBlank()
+                    ? itemRepository.findUniqueSyncedItemByDeviceAndHash(
+                            user.userId(), req.deviceId(), meta.fileHash()).orElse(null)
+                    : itemRepository.findItemByOwnerAndRelativePath(
+                            user.userId(), req.oldRelativePath()).orElse(null);
+            if (oldItem != null && !oldItem.directory()
+                    && oldItem.fileHash() != null
+                    && oldItem.fileHash().equalsIgnoreCase(meta.fileHash())) {
+                FileMetadata moved = itemRepository.moveSyncedFile(
+                        user.userId(), req.deviceId(), oldItem.relativePath(), meta);
+                return syncCheckResponse(
+                        SyncAction.NO_ACTION, moved.itemId(), moved.versionNumber(), null, List.of(), null);
+            }
+        }
         if (meta.itemId() != null && !meta.itemId().isBlank()
                 && userRepository.itemExists(meta.itemId())
                 && !userRepository.ownsItem(user.userId(), meta.itemId())) {

@@ -204,6 +204,35 @@ public class CloudItemRepository {
         }
     }
 
+    public Optional<FileMetadata> findUniqueSyncedItemByDeviceAndHash(
+            String ownerId,
+            String deviceId,
+            String fileHash
+    ) {
+        String relativePath = null;
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                     SELECT c.relative_path
+                     FROM cloud_items c
+                     JOIN file_versions v ON c.id = v.item_id AND c.current_version = v.version_number
+                     WHERE c.owner_id = ? AND c.is_synced = 1 AND c.is_directory = 0 AND c.is_deleted = 0
+                       AND v.modified_by_device = ? AND v.file_hash = ?
+                     LIMIT 2
+                     """)) {
+            ps.setString(1, ownerId);
+            ps.setString(2, deviceId);
+            ps.setString(3, fileHash);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return Optional.empty();
+                relativePath = rs.getString("relative_path");
+                if (rs.next()) return Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi tìm tệp đồng bộ theo thiết bị và nội dung", e);
+        }
+        return findItemByOwnerAndRelativePath(ownerId, relativePath);
+    }
+
     public synchronized String ensureSyncedDirectory(String ownerId, String relativePath) {
         String normalized = PathUtils.normalizeRelativePath(relativePath);
         if ("/".equals(normalized)) {
@@ -231,6 +260,91 @@ public class CloudItemRepository {
             }
         }
         return parentId;
+    }
+
+    public synchronized FileMetadata moveSyncedFile(
+            String ownerId,
+            String deviceId,
+            String oldRelativePath,
+            FileMetadata newMetadata
+    ) {
+        String oldPath = PathUtils.normalizeRelativePath(oldRelativePath);
+        String newPath = PathUtils.normalizeRelativePath(newMetadata.relativePath());
+        FileMetadata source = findItemByOwnerAndRelativePath(ownerId, oldPath)
+                .orElseThrow(() -> new NetworkNodeException("FILE_NOT_FOUND", "Không tìm thấy tệp đồng bộ ở vị trí cũ."));
+        if (source.directory() || !isCurrentVersionFromDevice(source.itemId(), deviceId)) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Tệp cũ không thuộc phiên đồng bộ của thiết bị này.");
+        }
+        if (source.fileHash() == null || !source.fileHash().equalsIgnoreCase(newMetadata.fileHash())) {
+            throw new NetworkNodeException("INVALID_REQUEST", "Nội dung tệp đã thay đổi; không thể xác nhận đây là thao tác di chuyển.");
+        }
+        if (oldPath.equals(newPath)) {
+            return source;
+        }
+
+        String parentPath = newPath.substring(0, newPath.lastIndexOf('/'));
+        String newParentId = ensureSyncedDirectory(ownerId, parentPath);
+        FileMetadata destination = findItemByOwnerAndRelativePath(ownerId, newPath).orElse(null);
+        boolean duplicateAtDestination = destination != null
+                && !destination.itemId().equals(source.itemId())
+                && !destination.directory()
+                && destination.fileHash() != null
+                && destination.fileHash().equalsIgnoreCase(newMetadata.fileHash())
+                && isCurrentVersionFromDevice(destination.itemId(), deviceId);
+        if (destination != null && !destination.itemId().equals(source.itemId()) && !duplicateAtDestination) {
+            throw new NetworkNodeException("INVALID_REQUEST", "Đã tồn tại mục khác tại vị trí đích.");
+        }
+        if (duplicateAtDestination) {
+            softDeleteItem(ownerId, source.itemId());
+            return destination;
+        }
+
+        long now = System.currentTimeMillis();
+        try (Connection conn = dbManager.getConnection()) {
+            conn.setAutoCommit(false);
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    UPDATE cloud_items
+                    SET parent_id = ?, relative_path = ?, item_name = ?, mime_type = ?, is_synced = 1, last_update = ?
+                    WHERE id = ? AND owner_id = ? AND is_deleted = 0 AND is_directory = 0
+                    """)) {
+                ps.setString(1, blankToNull(newParentId));
+                ps.setString(2, newPath);
+                ps.setString(3, newMetadata.itemName());
+                ps.setString(4, newMetadata.mimeType());
+                ps.setLong(5, now);
+                ps.setString(6, source.itemId());
+                ps.setString(7, ownerId);
+                if (ps.executeUpdate() != 1) {
+                    throw new NetworkNodeException("FILE_NOT_FOUND", "Tệp đồng bộ đã thay đổi trong lúc di chuyển.");
+                }
+                conn.commit();
+            } catch (RuntimeException | SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi di chuyển tệp đồng bộ", e);
+        }
+        return findItemByOwner(ownerId, source.itemId())
+                .orElseThrow(() -> new NetworkNodeException("FILE_NOT_FOUND", "Không tìm thấy tệp sau khi di chuyển."));
+    }
+
+    private boolean isCurrentVersionFromDevice(String itemId, String deviceId) {
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement("""
+                     SELECT 1
+                     FROM cloud_items c
+                     JOIN file_versions v ON c.id = v.item_id AND c.current_version = v.version_number
+                     WHERE c.id = ? AND c.is_synced = 1 AND v.modified_by_device = ?
+                     """)) {
+            ps.setString(1, itemId);
+            ps.setString(2, deviceId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi xác minh thiết bị đồng bộ", e);
+        }
     }
 
     private void markDirectoryAsSynced(String ownerId, String itemId) {

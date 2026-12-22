@@ -70,7 +70,7 @@ New-NetFirewallRule -DisplayName "Private Cloud Master Cluster (TCP 9000)" -Dire
 New-NetFirewallRule -DisplayName "Private Cloud Master Discovery (UDP 8888)" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 8888 -RemoteAddress LocalSubnet -Profile Any
 ```
 
-On each **Slave**, allow cluster connections and LAN discovery:
+On each **Slave**, allow cluster connections. Allow UDP discovery as well only if other nodes need to discover or send discovery requests to that Slave:
 
 ```powershell
 New-NetFirewallRule -DisplayName "Private Cloud Slave Cluster (TCP 9000)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9000 -RemoteAddress LocalSubnet -Profile Any
@@ -79,11 +79,13 @@ New-NetFirewallRule -DisplayName "Private Cloud Slave Discovery (UDP 8888)" -Dir
 
 The desktop Sync Agent connects outward to the Master and normally does not need inbound firewall rules. UDP discovery may still be blocked by hotspot/client-isolation settings even when these rules exist; enter the Master IP and TCP port manually in the Slave setup if discovery does not find it. Do not expose these ports to the Internet for a LAN demo.
 
+The Master must allow **inbound UDP 8888** to answer LAN scans. The Agent sends UDP broadcasts from an ephemeral local port to destination port 8888; its response returns to that ephemeral port, so it does not need an inbound UDP 8888 rule. Windows Firewall permits return traffic for an allowed outbound request by default. If outbound traffic is restricted, allow outbound UDP from the Agent to the LAN broadcast address on destination port 8888. The Slave's inbound UDP 8888 rule is not required for an Agent to find the Master.
+
 TCP uploads require a short-lived authorization grant from the Master. The grant is bound to the Agent's access token, file, version, and selected storage node; after the chunks are acknowledged, the Agent commits the file metadata to the Master so it appears in the Web file list. All cluster nodes and the sync Agent must share the same `cluster.secret` and be upgraded together because the binary upload protocol carries this grant and metadata-commit exchange.
 
 ### Browser file management
 
-Open the Master Web address in a browser to sign in and manage your private files. The browser UI supports folder navigation, folder creation, file upload/download, rename, and soft deletion. Uploads are sent as raw request bodies and routed by the Master to an available storage node. Account quota is checked before accepting an upload. Deleting a folder also soft-deletes its descendants; stored bytes are retained. The desktop Sync Agent currently uploads local file and folder changes to the cloud; it does not download existing cloud files to the local sync folder.
+Open the Master Web address in a browser to sign in and manage your private files. The browser UI supports folder navigation, folder creation, file upload/download, rename, and soft deletion. Uploads are sent as raw request bodies and routed by the Master to an available storage node. Account quota is checked before accepting an upload. Deleting a folder also soft-deletes its descendants; stored bytes are retained. The desktop Sync Agent currently uploads local file and folder changes to the cloud; it does not download existing cloud files to the local sync folder. The Agent pairs local file moves from filesystem delete/create events; when the Master can verify the same content and device identity, it updates that cloud item's path in place rather than creating another copy.
 
 The corresponding authenticated endpoints are:
 
