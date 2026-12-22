@@ -88,6 +88,7 @@ public class NodeEngine {
                         chunkStorageService,
                         (masterCoordinator != null) ? masterCoordinator.getNodeRepository() : null,
                         (masterCoordinator != null) ? masterCoordinator.getUserRepository() : null,
+                        (masterCoordinator != null) ? masterCoordinator.getItemRepository() : null,
                         upnpService
                 );
                 this.tcpServer = new BinarySocketServer(config, dispatcher, clientIp ->

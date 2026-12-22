@@ -82,6 +82,19 @@ public class NodeRepository {
         return Optional.empty();
     }
 
+    public Optional<NodeInfo> findNodeById(String nodeId) {
+        String sql = "SELECT * FROM storage_nodes WHERE node_id = ?";
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, nodeId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapRow(rs)) : Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi tìm Storage Node theo ID", e);
+        }
+    }
+
     public List<NodeInfo> findAllNodes() {
         List<NodeInfo> list = new ArrayList<>();
         try (Connection conn = dbManager.getConnection();

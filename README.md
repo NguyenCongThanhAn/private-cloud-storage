@@ -79,11 +79,11 @@ New-NetFirewallRule -DisplayName "Private Cloud Slave Discovery (UDP 8888)" -Dir
 
 The desktop Sync Agent connects outward to the Master and normally does not need inbound firewall rules. UDP discovery may still be blocked by hotspot/client-isolation settings even when these rules exist; enter the Master IP and TCP port manually in the Slave setup if discovery does not find it. Do not expose these ports to the Internet for a LAN demo.
 
-TCP uploads require a short-lived authorization grant from the Master. The grant is bound to the Agent's access token, file, version, and selected storage node; all cluster nodes must share the same `cluster.secret`. Upgrade the Master, Slaves, and sync Agent together because the binary upload protocol now carries this grant.
+TCP uploads require a short-lived authorization grant from the Master. The grant is bound to the Agent's access token, file, version, and selected storage node; after the chunks are acknowledged, the Agent commits the file metadata to the Master so it appears in the Web file list. All cluster nodes and the sync Agent must share the same `cluster.secret` and be upgraded together because the binary upload protocol carries this grant and metadata-commit exchange.
 
 ### Browser file management
 
-Open the Master Web address in a browser to sign in and manage your private files. The browser UI supports folder navigation, folder creation, file upload/download, rename, and soft deletion. Uploads are sent as raw request bodies and routed by the Master to an available storage node. Account quota is checked before accepting an upload. Deleting a folder also soft-deletes its descendants; stored bytes are retained.
+Open the Master Web address in a browser to sign in and manage your private files. The browser UI supports folder navigation, folder creation, file upload/download, rename, and soft deletion. Uploads are sent as raw request bodies and routed by the Master to an available storage node. Account quota is checked before accepting an upload. Deleting a folder also soft-deletes its descendants; stored bytes are retained. The desktop Sync Agent currently uploads local file and folder changes to the cloud; it does not download existing cloud files to the local sync folder.
 
 The corresponding authenticated endpoints are:
 

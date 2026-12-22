@@ -20,6 +20,7 @@
   const path = [];
   let pendingLogin = null;
   let sharingItem = null;
+  let showingSyncedFiles = false;
 
   function authHeaders(extra = {}) {
     return { ...extra, Authorization: `Bearer ${sessionStorage.getItem(tokenKey)}` };
@@ -62,7 +63,7 @@
 
   function renderBreadcrumbs() {
     breadcrumbs.replaceChildren();
-    const crumbs = [{ id: "", name: "Tất cả tệp" }, ...path];
+    const crumbs = [{ id: "", name: showingSyncedFiles ? "Thư mục đồng bộ" : "Tất cả tệp" }, ...path];
     crumbs.forEach((crumb, index) => {
       if (index) {
         const separator = document.createElement("span");
@@ -86,7 +87,10 @@
     try {
       showMessage(fileMessage, "");
       renderBreadcrumbs();
-      const query = folderId() ? `?parentId=${encodeURIComponent(folderId())}` : "";
+      const params = new URLSearchParams();
+      if (folderId()) params.set("parentId", folderId());
+      if (showingSyncedFiles) params.set("source", "sync");
+      const query = params.size ? `?${params}` : "";
       const items = await api(`/api/v1/files${query}`);
       list.replaceChildren();
       emptyState.classList.toggle("hidden", items.length > 0);
@@ -128,8 +132,10 @@
       actions.append(actionButton("Chia sẻ", "button-secondary", () => openShareDialog(item)));
     }
 
-    actions.append(actionButton("Đổi tên", "button-quiet", () => renameItem(item)));
-    actions.append(actionButton("Xóa", "button-danger", () => deleteItem(item)));
+    if (!showingSyncedFiles) {
+      actions.append(actionButton("Đổi tên", "button-quiet", () => renameItem(item)));
+      actions.append(actionButton("Xóa", "button-danger", () => deleteItem(item)));
+    }
     actionsCell.append(actions);
     row.append(nameCell, typeCell, sizeCell, updatedCell, actionsCell);
     return row;
@@ -299,6 +305,26 @@
       showMessage(fileMessage, error.message);
     }
   });
+
+  const webFilesTab = document.querySelector("#web-files-tab");
+  const syncedFilesTab = document.querySelector("#synced-files-tab");
+  function setFileView(showSynced) {
+    showingSyncedFiles = showSynced;
+    path.splice(0);
+    webFilesTab.classList.toggle("button-secondary", !showSynced);
+    webFilesTab.classList.toggle("button-quiet", showSynced);
+    webFilesTab.setAttribute("aria-pressed", String(!showSynced));
+    syncedFilesTab.classList.toggle("button-secondary", showSynced);
+    syncedFilesTab.classList.toggle("button-quiet", !showSynced);
+    syncedFilesTab.setAttribute("aria-pressed", String(showSynced));
+    document.querySelector("#new-folder").classList.toggle("hidden", showSynced);
+    document.querySelector(".upload-button").classList.toggle("hidden", showSynced);
+    document.querySelector("#files-panel h1").textContent = showSynced ? "Thư mục đồng bộ" : "Tệp của tôi";
+    emptyState.textContent = showSynced ? "Chưa có nội dung được đồng bộ từ thiết bị." : "Thư mục này chưa có tệp.";
+    loadFiles();
+  }
+  webFilesTab.addEventListener("click", () => setFileView(false));
+  syncedFilesTab.addEventListener("click", () => setFileView(true));
 
   document.querySelector("#upload-input").addEventListener("change", async event => {
     const files = Array.from(event.target.files || []);

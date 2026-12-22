@@ -21,6 +21,8 @@ public enum PacketType {
     SYNC_CHECK_RES((byte) 0x21),
     DELTA_SYNC_REQ((byte) 0x22),
     DELTA_SYNC_RES((byte) 0x23),
+    SYNC_COMMIT_REQ((byte) 0x24),
+    SYNC_COMMIT_RES((byte) 0x25),
     // --- 0x3X: Quản lý Cụm & Đồng bộ giữa các Node ---
     HEARTBEAT((byte) 0x30),
     NODE_GOSSIP((byte) 0x31),

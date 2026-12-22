@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import exception.NetworkNodeException;
+import util.PathUtils;
 
 public class CloudItemRepository {
 
@@ -29,9 +30,13 @@ public class CloudItemRepository {
     }
 
     public List<FileMetadata> findItemsByOwner(String ownerId, String parentId) {
+        return findItemsByOwner(ownerId, parentId, false);
+    }
+
+    public List<FileMetadata> findItemsByOwner(String ownerId, String parentId, boolean synced) {
         String sql = (parentId == null)
-                ? "SELECT c.*, v.file_size, v.file_hash FROM cloud_items c LEFT JOIN file_versions v ON c.id = v.item_id AND c.current_version = v.version_number WHERE c.owner_id = ? AND c.parent_id IS NULL AND c.is_deleted = 0 ORDER BY c.is_directory DESC, c.item_name ASC"
-                : "SELECT c.*, v.file_size, v.file_hash FROM cloud_items c LEFT JOIN file_versions v ON c.id = v.item_id AND c.current_version = v.version_number WHERE c.owner_id = ? AND c.parent_id = ? AND c.is_deleted = 0 ORDER BY c.is_directory DESC, c.item_name ASC";
+                ? "SELECT c.*, v.file_size, v.file_hash FROM cloud_items c LEFT JOIN file_versions v ON c.id = v.item_id AND c.current_version = v.version_number WHERE c.owner_id = ? AND c.parent_id IS NULL AND c.is_deleted = 0 AND c.is_synced = ? ORDER BY c.is_directory DESC, c.item_name ASC"
+                : "SELECT c.*, v.file_size, v.file_hash FROM cloud_items c LEFT JOIN file_versions v ON c.id = v.item_id AND c.current_version = v.version_number WHERE c.owner_id = ? AND c.parent_id = ? AND c.is_deleted = 0 AND c.is_synced = ? ORDER BY c.is_directory DESC, c.item_name ASC";
 
         List<FileMetadata> list = new ArrayList<>();
         try (Connection conn = dbManager.getConnection();
@@ -39,6 +44,9 @@ public class CloudItemRepository {
             ps.setString(1, ownerId);
             if (parentId != null) {
                 ps.setString(2, parentId);
+                ps.setInt(3, synced ? 1 : 0);
+            } else {
+                ps.setInt(2, synced ? 1 : 0);
             }
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -159,6 +167,81 @@ public class CloudItemRepository {
             }
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi truy vấn thông tin tệp tin", e);
+        }
+    }
+
+    public Optional<FileMetadata> findItemByOwnerAndRelativePath(String ownerId, String relativePath) {
+        String sql = """
+                SELECT c.*, v.file_size, v.file_hash
+                FROM cloud_items c
+                LEFT JOIN file_versions v ON c.id = v.item_id AND c.current_version = v.version_number
+                WHERE c.owner_id = ? AND c.relative_path = ? AND c.is_deleted = 0
+                LIMIT 1
+                """;
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, ownerId);
+            ps.setString(2, PathUtils.normalizeRelativePath(relativePath));
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return Optional.empty();
+                return Optional.of(new FileMetadata(
+                        rs.getString("id"),
+                        rs.getString("parent_id"),
+                        rs.getString("relative_path"),
+                        rs.getString("item_name"),
+                        rs.getString("mime_type"),
+                        rs.getInt("is_directory") == 1,
+                        rs.getInt("current_version"),
+                        rs.getLong("file_size"),
+                        rs.getString("file_hash"),
+                        rs.getLong("last_update"),
+                        false,
+                        Collections.emptyList()
+                ));
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi tìm tệp theo đường dẫn đồng bộ", e);
+        }
+    }
+
+    public synchronized String ensureSyncedDirectory(String ownerId, String relativePath) {
+        String normalized = PathUtils.normalizeRelativePath(relativePath);
+        if ("/".equals(normalized)) {
+            return null;
+        }
+        String[] segments = normalized.substring(1).split("/");
+        String parentId = null;
+        StringBuilder currentPath = new StringBuilder();
+        for (String segment : segments) {
+            if (segment.isBlank() || ".".equals(segment) || "..".equals(segment)) {
+                throw new NetworkNodeException("INVALID_PATH", "Đường dẫn đồng bộ không hợp lệ.");
+            }
+            currentPath.append('/').append(segment);
+            String path = currentPath.toString();
+            Optional<FileMetadata> existing = findItemByOwnerAndRelativePath(ownerId, path);
+            if (existing.isPresent()) {
+                if (!existing.get().directory()) {
+                    throw new NetworkNodeException("INVALID_PATH", "Một thành phần trong đường dẫn đồng bộ không phải thư mục.");
+                }
+                parentId = existing.get().itemId();
+                markDirectoryAsSynced(ownerId, parentId);
+            } else {
+                parentId = createDirectory(ownerId, parentId, segment).itemId();
+                markDirectoryAsSynced(ownerId, parentId);
+            }
+        }
+        return parentId;
+    }
+
+    private void markDirectoryAsSynced(String ownerId, String itemId) {
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "UPDATE cloud_items SET is_synced = 1 WHERE id = ? AND owner_id = ? AND is_directory = 1")) {
+            ps.setString(1, itemId);
+            ps.setString(2, ownerId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Lỗi đánh dấu thư mục đồng bộ", e);
         }
     }
 
@@ -430,14 +513,15 @@ public class CloudItemRepository {
 
     public void recordSyncedFileVersion(String ownerId, FileMetadata meta, String targetNodeId, String deviceId) {
         String upsertItemSql = """
-                INSERT INTO cloud_items (id, owner_id, parent_id, relative_path, item_name, mime_type, is_directory, current_version, is_deleted, last_update)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                INSERT INTO cloud_items (id, owner_id, parent_id, relative_path, item_name, mime_type, is_directory, current_version, is_deleted, last_update, is_synced)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     relative_path = excluded.relative_path,
                     item_name = excluded.item_name,
                     mime_type = excluded.mime_type,
                     current_version = excluded.current_version,
                     is_deleted = 0,
+                    is_synced = excluded.is_synced,
                     last_update = excluded.last_update;
                 """;
 
@@ -473,6 +557,7 @@ public class CloudItemRepository {
                 psItem.setInt(7, meta.directory() ? 1 : 0);
                 psItem.setInt(8, meta.versionNumber());
                 psItem.setLong(9, now);
+                psItem.setInt(10, "web".equals(deviceId) ? 0 : 1);
                 psItem.executeUpdate();
 
                 if (!meta.directory()) {

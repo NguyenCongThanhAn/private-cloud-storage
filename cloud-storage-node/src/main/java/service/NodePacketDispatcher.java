@@ -10,6 +10,7 @@ import dto.node.NodeHeartbeatRequest;
 import dto.sync.ChunkAckPayload;
 import dto.sync.SyncCheckRequest;
 import dto.sync.SyncCheckResponse;
+import dto.sync.SyncCommitRequest;
 import crypto.UploadAuthorizationToken;
 import exception.NetworkNodeException;
 import exception.StorageException;
@@ -27,6 +28,7 @@ import protocol.binary.PacketType;
 import protocol.binary.PacketSender;
 import repository.NodeRepository;
 import repository.UserRepository;
+import repository.CloudItemRepository;
 import util.NetworkIpUtils;
 
 import java.net.Socket;
@@ -43,6 +45,7 @@ public class NodePacketDispatcher implements PacketDispatcher {
     private final ChunkStorageService chunkStorageService;
     private final NodeRepository nodeRepository;
     private final UserRepository userRepository;
+    private final CloudItemRepository itemRepository;
     private final PortForwardingService upnpService;
     private final Set<Socket> authenticatedAgentConnections = ConcurrentHashMap.newKeySet();
     private final Set<Socket> authenticatedClusterConnections = ConcurrentHashMap.newKeySet();
@@ -56,10 +59,22 @@ public class NodePacketDispatcher implements PacketDispatcher {
             UserRepository userRepository,
             PortForwardingService upnpService
     ) {
+        this(config, chunkStorageService, nodeRepository, userRepository, null, upnpService);
+    }
+
+    public NodePacketDispatcher(
+            NodeConfig config,
+            ChunkStorageService chunkStorageService,
+            NodeRepository nodeRepository,
+            UserRepository userRepository,
+            CloudItemRepository itemRepository,
+            PortForwardingService upnpService
+    ) {
         this.config = config;
         this.chunkStorageService = chunkStorageService;
         this.nodeRepository = nodeRepository;
         this.userRepository = userRepository;
+        this.itemRepository = itemRepository;
         this.upnpService = upnpService;
     }
 
@@ -79,6 +94,10 @@ public class NodePacketDispatcher implements PacketDispatcher {
             case SYNC_CHECK_REQ -> {
                 UserProfileResponse user = requireAuthenticatedAgent(clientSocket, true);
                 yield handleSyncCheck(frame.payload(), user, clientSocket);
+            }
+            case SYNC_COMMIT_REQ -> {
+                UserProfileResponse user = requireAuthenticatedAgent(clientSocket, true);
+                yield handleSyncCommit(frame.payload(), user, clientSocket);
             }
             case CHUNK_UPLOAD -> {
                 UserProfileResponse user = requireAuthenticatedAgent(clientSocket, false);
@@ -318,10 +337,28 @@ public class NodePacketDispatcher implements PacketDispatcher {
         }
         SyncCheckRequest req = BinarySerializer.decodeSyncCheckReq(payload);
         FileMetadata meta = req.fileMetadata();
+        if (meta == null || meta.relativePath() == null || meta.relativePath().isBlank()) {
+            throw new NetworkNodeException("INVALID_PATH", "Đường dẫn đồng bộ không hợp lệ.");
+        }
+        if (meta.directory()) {
+            if (itemRepository == null) {
+                throw new NetworkNodeException("INTERNAL_ERROR", "Dịch vụ metadata chưa sẵn sàng.");
+            }
+            itemRepository.ensureSyncedDirectory(user.userId(), meta.relativePath());
+            return syncCheckResponse(SyncAction.NO_ACTION, null, 0, null, List.of(), null);
+        }
         if (meta.itemId() != null && !meta.itemId().isBlank()
                 && userRepository.itemExists(meta.itemId())
                 && !userRepository.ownsItem(user.userId(), meta.itemId())) {
             throw new NetworkNodeException("ACCESS_DENIED", "Không có quyền sửa tệp tin này.");
+        }
+        FileMetadata existing = itemRepository == null ? null
+                : itemRepository.findItemByOwnerAndRelativePath(user.userId(), meta.relativePath()).orElse(null);
+        if (existing != null && existing.directory()) {
+            throw new NetworkNodeException("INVALID_PATH", "Đường dẫn đồng bộ đang trỏ tới thư mục.");
+        }
+        if (existing != null && existing.fileHash() != null && existing.fileHash().equalsIgnoreCase(meta.fileHash())) {
+            return syncCheckResponse(SyncAction.NO_ACTION, existing.itemId(), existing.versionNumber(), null, List.of(), null);
         }
         String lanIp = NetworkIpUtils.getLocalLanIp();
         String pubIp = upnpService != null ? upnpService.getExternalIpAddress() : null;
@@ -332,8 +369,9 @@ public class NodePacketDispatcher implements PacketDispatcher {
         if (agentFingerprint == null || agentFingerprint.isBlank()) {
             throw new NetworkNodeException("UNAUTHORIZED", "Phiên Agent không có thông tin xác thực hợp lệ.");
         }
-        String itemId = (meta.itemId() != null && !meta.itemId().isBlank()) ? meta.itemId() : UUID.randomUUID().toString();
-        int nextVersion = (req.action() == SyncAction.CREATE) ? 1 : meta.versionNumber() + 1;
+        String itemId = existing != null ? existing.itemId()
+                : (meta.itemId() != null && !meta.itemId().isBlank() ? meta.itemId() : UUID.randomUUID().toString());
+        int nextVersion = existing != null ? existing.versionNumber() + 1 : 1;
         List missingChunks = new ArrayList<>();
         for (int i = 0; i < meta.getTotalChunks(); i++) {
             missingChunks.add(i);
@@ -360,6 +398,80 @@ public class NodePacketDispatcher implements PacketDispatcher {
                 BinaryPacketCodec.FLAG_NONE,
                 PacketType.SYNC_CHECK_RES,
                 BinarySerializer.encodeSyncCheckRes(res)
+        );
+    }
+
+    private BinaryPacketCodec.BinaryFrame handleSyncCommit(
+            byte[] payload,
+            UserProfileResponse user,
+            Socket clientSocket
+    ) {
+        if (!config.isMaster() || itemRepository == null || nodeRepository == null) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Yêu cầu SYNC_COMMIT phải gửi tới Master Node.");
+        }
+        SyncCommitRequest req = BinarySerializer.decodeSyncCommitReq(payload);
+        FileMetadata meta = req.fileMetadata();
+        String tokenFingerprint = authenticatedAgentTokenFingerprints.get(clientSocket);
+        if (meta == null || meta.directory()
+                || !req.itemId().equals(meta.itemId())
+                || req.versionNumber() != meta.versionNumber()
+                || tokenFingerprint == null
+                || !UploadAuthorizationToken.isValid(
+                        req.uploadAuthorization(),
+                        config.getClusterSecret(),
+                        user.userId(),
+                        req.itemId(),
+                        req.versionNumber(),
+                        req.targetNodeId(),
+                        tokenFingerprint,
+                        System.currentTimeMillis())) {
+            throw new NetworkNodeException("ACCESS_DENIED", "Hoàn tất đồng bộ không có quyền hợp lệ.");
+        }
+        NodeInfo target = nodeRepository.findNodeById(req.targetNodeId())
+                .orElseThrow(() -> new NetworkNodeException("NODE_OFFLINE", "Không tìm thấy Node lưu trữ đích."));
+        if (meta.relativePath() == null || meta.relativePath().isBlank()) {
+            throw new NetworkNodeException("INVALID_PATH", "Đường dẫn đồng bộ không hợp lệ.");
+        }
+        int separator = meta.relativePath().replace('\\', '/').lastIndexOf('/');
+        String parentPath = separator <= 0 ? "/" : meta.relativePath().substring(0, separator);
+        String parentId = itemRepository.ensureSyncedDirectory(user.userId(), parentPath);
+        FileMetadata committedMetadata = new FileMetadata(
+                req.itemId(),
+                parentId,
+                meta.relativePath(),
+                meta.itemName(),
+                meta.mimeType(),
+                false,
+                req.versionNumber(),
+                meta.fileSize(),
+                meta.fileHash(),
+                meta.lastModified(),
+                false,
+                meta.chunks()
+        );
+        itemRepository.recordSyncedFileVersion(user.userId(), committedMetadata, target.nodeId(), req.deviceId());
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.SYNC_COMMIT_RES,
+                new byte[0]
+        );
+    }
+
+    private BinaryPacketCodec.BinaryFrame syncCheckResponse(
+            SyncAction action,
+            String itemId,
+            int version,
+            NodeInfo targetNode,
+            List<Integer> missingChunks,
+            String authorization
+    ) {
+        return new BinaryPacketCodec.BinaryFrame(
+                BinaryPacketCodec.PROTOCOL_VERSION,
+                BinaryPacketCodec.FLAG_NONE,
+                PacketType.SYNC_CHECK_RES,
+                BinarySerializer.encodeSyncCheckRes(
+                        new SyncCheckResponse(action, itemId, version, targetNode, missingChunks, authorization))
         );
     }
 // =========================================================================

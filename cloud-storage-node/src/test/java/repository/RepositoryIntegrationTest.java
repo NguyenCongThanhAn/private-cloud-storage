@@ -148,6 +148,41 @@ class RepositoryIntegrationTest {
     }
 
     @Test
+    void agentSyncCreatesMissingNestedFoldersBeforeRecordingFile() {
+        String ownerId = userRepository.findAllUsers().get(0).userId();
+        FileMetadata webFolder = itemRepository.createDirectory(ownerId, null, "WebDocuments");
+        String parentId = itemRepository.ensureSyncedDirectory(ownerId, "/AgentDocs/Source");
+        NodeInfo node = new NodeInfo(
+                "agent-sync-node", "Agent Sync Node", "127.0.0.1", null, 9000,
+                10_000_000L, 10_000_000L, NodeInfo.NodeStatus.ONLINE,
+                NodeInfo.NodeRole.MASTER, System.currentTimeMillis());
+        nodeRepository.upsertNode(node);
+        FileMetadata syncedFile = new FileMetadata(
+                "agent-sync-file", parentId, "/AgentDocs/Source/testcode.cpp", "testcode.cpp",
+                "text/x-c++src", false, 1, 4L, "hash", System.currentTimeMillis(),
+                false, Collections.emptyList());
+        itemRepository.recordSyncedFileVersion(ownerId, syncedFile, node.nodeId(), "agent-device");
+
+        var webItems = itemRepository.findItemsByOwner(ownerId, null);
+        assertEquals(1, webItems.size());
+        assertEquals(webFolder.itemId(), webItems.get(0).itemId());
+
+        FileMetadata folder = itemRepository.findItemsByOwner(ownerId, null, true).stream()
+                .filter(FileMetadata::directory).findFirst().orElseThrow();
+        FileMetadata nestedFolder = itemRepository.findItemsByOwner(ownerId, folder.itemId(), true).stream()
+                .filter(FileMetadata::directory).findFirst().orElseThrow();
+        FileMetadata storedFile = itemRepository.findItemsByOwner(ownerId, nestedFolder.itemId(), true).stream()
+                .findFirst().orElseThrow();
+
+        assertEquals("/AgentDocs", folder.relativePath());
+        assertEquals("/AgentDocs/Source", nestedFolder.relativePath());
+        assertEquals("testcode.cpp", storedFile.itemName());
+        assertEquals(nestedFolder.itemId(), storedFile.parentId());
+        assertTrue(itemRepository.findItemsByOwner(ownerId, null, true).stream()
+                .noneMatch(item -> item.itemId().equals(webFolder.itemId())));
+    }
+
+    @Test
     void storageReservationsPreventQuotaOvercommitAndCanBeReleased() {
         var user = userRepository.createUser(
                 "small-quota", "small-quota@privatecloud.local", "password",

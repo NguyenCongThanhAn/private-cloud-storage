@@ -49,7 +49,7 @@ public final class NodeConfig {
         this.nodeId = (storedId != null && !storedId.isBlank()) ? storedId : HardwareIdUtil.getHardwareId();
         this.nodeName = props.getProperty("node.name", "Cloud-Node");
         this.role = NodeInfo.NodeRole.valueOf(props.getProperty("node.role", "MASTER").toUpperCase());
-        this.tcpPort = Integer.parseInt(props.getProperty("node.tcp.port", "9000"));
+        this.tcpPort = Integer.parseInt(props.getProperty("node.tcp.port", String.valueOf(CloudConstants.DEFAULT_TCP_PORT)));
         this.webPort = Integer.parseInt(props.getProperty("node.web.port", String.valueOf(CloudConstants.DEFAULT_NODE_PORT)));
         this.udpDiscoveryPort = Integer.parseInt(props.getProperty("node.udp.port", String.valueOf(CloudConstants.LAN_DISCOVERY_PORT)));
 
@@ -62,7 +62,7 @@ public final class NodeConfig {
         this.enableUpnp = Boolean.parseBoolean(props.getProperty("network.upnp.enabled", "false"));
         this.masterFileStorageEnabled = Boolean.parseBoolean(props.getProperty("master.storage.enabled", "true"));
         this.masterHost = props.getProperty("cluster.master.host", "");
-        this.masterTcpPort = Integer.parseInt(props.getProperty("cluster.master.port", "9000"));
+        this.masterTcpPort = Integer.parseInt(props.getProperty("cluster.master.port", String.valueOf(CloudConstants.DEFAULT_TCP_PORT)));
         this.clusterSecret = props.getProperty("cluster.secret", "default-private-cloud-secret");
 
         this.tunnelWebUrl = normalizeUrl(props.getProperty("tunnel.web.url", ""));
@@ -93,7 +93,7 @@ public final class NodeConfig {
                 props.setProperty("node.id", HardwareIdUtil.getHardwareId());
                 props.setProperty("node.name", defaultHostname + "-Node");
                 props.setProperty("node.role", "MASTER");
-                props.setProperty("node.tcp.port", "9000");
+                props.setProperty("node.tcp.port", String.valueOf(CloudConstants.DEFAULT_TCP_PORT));
                 props.setProperty("node.web.port", String.valueOf(CloudConstants.DEFAULT_NODE_PORT));
                 props.setProperty("node.udp.port", String.valueOf(CloudConstants.LAN_DISCOVERY_PORT));
                 props.setProperty("node.storage.dir", baseDir.resolve("storage").toString());
@@ -101,7 +101,7 @@ public final class NodeConfig {
                 props.setProperty("network.upnp.enabled", "false");
                 props.setProperty("master.storage.enabled", "true");
                 props.setProperty("cluster.master.host", "");
-                props.setProperty("cluster.master.port", "9000");
+                props.setProperty("cluster.master.port", String.valueOf(CloudConstants.DEFAULT_TCP_PORT));
                 props.setProperty("cluster.secret", "secret-" + UUID.randomUUID().toString().substring(0, 8));
                 props.setProperty("tunnel.web.url", "");
                 props.setProperty("tunnel.tcp.endpoint", "");

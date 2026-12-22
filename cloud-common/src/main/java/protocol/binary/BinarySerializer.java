@@ -6,6 +6,7 @@ import dto.node.NodeHeartbeatRequest;
 import dto.sync.ChunkAckPayload;
 import dto.sync.SyncCheckRequest;
 import dto.sync.SyncCheckResponse;
+import dto.sync.SyncCommitRequest;
 import exception.StorageException;
 import model.ChunkMetadata;
 import model.FileMetadata;
@@ -202,6 +203,34 @@ public final class BinarySerializer {
             return new SyncCheckResponse(action, itemId, targetVersion, targetNode, missing, uploadAuthorization);
         } catch (IOException e) {
             throw new StorageException("DECODE_ERROR", "Lỗi giải gói SyncCheckResponse", e);
+        }
+    }
+
+    public static byte[] encodeSyncCommitReq(SyncCommitRequest req) {
+        try (ByteArrayOutputStream baos = new ByteArrayOutputStream(); DataOutputStream dos = new DataOutputStream(baos)) {
+            writeString(dos, req.deviceId());
+            writeString(dos, req.itemId());
+            dos.writeInt(req.versionNumber());
+            writeString(dos, req.targetNodeId());
+            writeString(dos, req.uploadAuthorization());
+            writeFileMetadata(dos, req.fileMetadata());
+            return baos.toByteArray();
+        } catch (IOException e) {
+            throw new StorageException("ENCODE_ERROR", "Lỗi đóng gói SyncCommitRequest", e);
+        }
+    }
+
+    public static SyncCommitRequest decodeSyncCommitReq(byte[] data) {
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(data))) {
+            return new SyncCommitRequest(
+                    readString(dis),
+                    readString(dis),
+                    dis.readInt(),
+                    readString(dis),
+                    readString(dis),
+                    readFileMetadata(dis));
+        } catch (IOException e) {
+            throw new StorageException("DECODE_ERROR", "Lỗi giải gói SyncCommitRequest", e);
         }
     }
 

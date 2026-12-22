@@ -89,6 +89,7 @@ public class DatabaseManager implements AutoCloseable {
                     current_version INTEGER DEFAULT 1,
                     is_deleted INTEGER DEFAULT 0,
                     last_update INTEGER NOT NULL,
+                    is_synced INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
                     FOREIGN KEY (parent_id) REFERENCES cloud_items(id) ON DELETE CASCADE
                 );
@@ -171,11 +172,56 @@ public class DatabaseManager implements AutoCloseable {
             for (String sql : ddlStatements) {
                 stmt.execute(sql);
             }
+            ensureSyncedItemsColumn(conn);
             seedDefaultAdmin(conn);
             rotateLegacyDefaultAdminPassword(conn);
             System.out.println("[Database] Đã khởi tạo SQLite Schema thành công.");
         } catch (SQLException e) {
             throw new RuntimeException("Lỗi khởi tạo SQLite Database", e);
+        }
+    }
+
+    private void ensureSyncedItemsColumn(Connection conn) throws SQLException {
+        boolean hasSyncedColumn = false;
+        try (Statement stmt = conn.createStatement();
+             ResultSet columns = stmt.executeQuery("PRAGMA table_info(cloud_items)")) {
+            while (columns.next()) {
+                if ("is_synced".equals(columns.getString("name"))) {
+                    hasSyncedColumn = true;
+                    break;
+                }
+            }
+        }
+        if (!hasSyncedColumn) {
+            try (Statement stmt = conn.createStatement()) {
+                stmt.execute("ALTER TABLE cloud_items ADD COLUMN is_synced INTEGER NOT NULL DEFAULT 0");
+            }
+        }
+        try (Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("""
+                    UPDATE cloud_items
+                    SET is_synced = 1
+                    WHERE id IN (
+                        SELECT c.id
+                        FROM cloud_items c
+                        JOIN file_versions v ON c.id = v.item_id
+                        WHERE c.is_directory = 0
+                          AND v.modified_by_device IS NOT NULL
+                          AND v.modified_by_device <> 'web'
+                    )
+                    """);
+            stmt.executeUpdate("""
+                    UPDATE cloud_items AS parent
+                    SET is_synced = 1
+                    WHERE parent.is_directory = 1
+                      AND EXISTS (
+                          SELECT 1
+                          FROM cloud_items child
+                          WHERE child.owner_id = parent.owner_id
+                            AND child.is_synced = 1
+                            AND substr(child.relative_path, 1, length(parent.relative_path) + 1) = parent.relative_path || '/'
+                      )
+                    """);
         }
     }
 

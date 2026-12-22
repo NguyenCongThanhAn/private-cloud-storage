@@ -185,8 +185,13 @@ public class FolderWatcherService implements AutoCloseable {
         ScheduledFuture<?> newTask = debounceScheduler.schedule(() -> {
             pendingTasks.remove(filePath);
 
+            if (action != SyncAction.DELETE && !Files.exists(filePath)) {
+                System.out.println("[Watcher] Bỏ qua tệp đã bị di chuyển hoặc xóa trước khi đồng bộ: " + filePath);
+                return;
+            }
+
             // Kiểm tra xem file còn đang bị tiến trình khác khóa ghi (file lock) hay không
-            if (action != SyncAction.DELETE && Files.exists(filePath) && !Files.isDirectory(filePath)) {
+            if (action != SyncAction.DELETE && !Files.isDirectory(filePath)) {
                 if (!isFileReady(filePath)) {
                     // Nếu file vẫn đang được copy/ghi dở -> Hoãn thêm 1.5 giây nữa
                     scheduleDebouncedEvent(filePath, action);

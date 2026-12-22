@@ -8,6 +8,7 @@ import dto.node.NodeHeartbeatRequest;
 import dto.sync.ChunkAckPayload;
 import dto.sync.SyncCheckRequest;
 import dto.sync.SyncCheckResponse;
+import dto.sync.SyncCommitRequest;
 import protocol.DiscoveryPacket;
 import protocol.ErrorCode;
 
@@ -81,6 +82,10 @@ public final class PacketSender {
 
     public static void sendSyncCheckRes(OutputStream out, SyncCheckResponse res) throws IOException {
         sendSafe(out, PacketType.SYNC_CHECK_RES, BinaryPacketCodec.FLAG_NONE, BinarySerializer.encodeSyncCheckRes(res));
+    }
+
+    public static void sendSyncCommitReq(OutputStream out, SyncCommitRequest req) throws IOException {
+        sendSafe(out, PacketType.SYNC_COMMIT_REQ, BinaryPacketCodec.FLAG_NONE, BinarySerializer.encodeSyncCommitReq(req));
     }
 
     // (Sẵn sàng bổ sung sendDeltaSyncReq / sendDeltaSyncRes 0x22 - 0x23 khi có encode trong BinarySerializer)

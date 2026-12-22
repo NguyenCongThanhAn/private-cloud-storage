@@ -9,6 +9,7 @@ public final class CloudConstants {
     // --- Cấu hình Mạng & Discovery ---
     public static final String PROTOCOL_VERSION = "1.0";
     public static final int DEFAULT_NODE_PORT = 8080;
+    public static final int DEFAULT_TCP_PORT = 9000;
     public static final int LAN_DISCOVERY_PORT = 8888;
     public static final String DISCOVERY_MAGIC_HEADER = "PRIVATE_CLOUD_DISCOVERY_V1";
     public static final long HEARTBEAT_INTERVAL_MS = 15_000L; // 15 giây gửi nhịp tim 1 lần

@@ -8,6 +8,7 @@ import dto.handshake.HandshakeResponse;
 import dto.sync.ChunkAckPayload;
 import dto.sync.SyncCheckRequest;
 import dto.sync.SyncCheckResponse;
+import dto.sync.SyncCommitRequest;
 import exception.NetworkNodeException;
 import exception.StorageException;
 import model.ChunkMetadata;
@@ -33,6 +34,7 @@ import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Enumeration;
@@ -75,7 +77,7 @@ public class AgentNetworkClient {
 
         String configured = config.getMasterEndpoint();
         if (configured != null && !configured.isBlank()) {
-            HostPort remoteMaster = parseEndpoint(configured, CloudConstants.DEFAULT_NODE_PORT);
+            HostPort remoteMaster = parseEndpoint(configured, CloudConstants.DEFAULT_TCP_PORT);
             System.out.println("[Agent Network] Sử dụng địa chỉ Master từ xa: " + remoteMaster.host() + ":" + remoteMaster.port());
             this.resolvedMaster = remoteMaster;
             return remoteMaster;
@@ -250,8 +252,26 @@ public class AgentNetworkClient {
      * 3. Quy trình đồng bộ trọn vẹn 1 tệp tin từ máy Agent lên Cloud
      */
     public void syncFileToCloud(Path localFilePath, SyncAction action) {
+        if (action == SyncAction.DELETE) {
+            System.out.println("[Sync] Bỏ qua sự kiện xóa cục bộ (chưa đồng bộ thao tác xóa lên Cloud): " + localFilePath);
+            return;
+        }
+        if (!Files.exists(localFilePath)) {
+            System.out.println("[Sync] Bỏ qua tệp đã bị di chuyển hoặc xóa trước khi đồng bộ: " + localFilePath);
+            return;
+        }
+
         HostPort master = resolveMasterEndpoint();
-        FileMetadata metadata = FileChunker.analyzeFile(config.getSyncDirectory(), localFilePath, CloudConstants.DEFAULT_CHUNK_SIZE);
+        FileMetadata metadata;
+        try {
+            metadata = FileChunker.analyzeFile(config.getSyncDirectory(), localFilePath, CloudConstants.DEFAULT_CHUNK_SIZE);
+        } catch (StorageException e) {
+            if (!Files.exists(localFilePath)) {
+                System.out.println("[Sync] Bỏ qua tệp đã bị di chuyển hoặc xóa trong khi phân tích: " + localFilePath);
+                return;
+            }
+            throw e;
+        }
         SyncCheckResponse syncPlan = requestSyncPlanFromMaster(master, metadata, action);
         if (syncPlan.requiredAction() == SyncAction.NO_ACTION) {
             System.out.println("[Sync] Tệp tin đã đồng bộ sẵn (trùng Hash): " + metadata.relativePath());
@@ -259,6 +279,49 @@ public class AgentNetworkClient {
         }
         if (syncPlan.requiredAction() == SyncAction.UPLOAD_REQUIRED && !metadata.directory()) {
             uploadChunksToTargetNode(localFilePath, metadata, syncPlan);
+            FileMetadata committedMetadata = new FileMetadata(
+                    syncPlan.itemId(),
+                    metadata.parentId(),
+                    metadata.relativePath(),
+                    metadata.itemName(),
+                    metadata.mimeType(),
+                    false,
+                    syncPlan.targetVersion(),
+                    metadata.fileSize(),
+                    metadata.fileHash(),
+                    metadata.lastModified(),
+                    false,
+                    metadata.chunks()
+            );
+            commitSyncMetadata(master, new SyncCommitRequest(
+                    config.getDeviceId(),
+                    syncPlan.itemId(),
+                    syncPlan.targetVersion(),
+                    syncPlan.targetNode().nodeId(),
+                    syncPlan.uploadAuthorization(),
+                    committedMetadata
+            ));
+        }
+    }
+
+    private void commitSyncMetadata(HostPort master, SyncCommitRequest request) {
+        try (Socket socket = config.createTcpClientSocket(master.host(), master.port());
+             OutputStream out = socket.getOutputStream();
+             InputStream in = socket.getInputStream()) {
+            socket.setSoTimeout(15_000);
+            socket.setTcpNoDelay(true);
+            performHandshake(out, in);
+            PacketSender.sendSyncCommitReq(out, request);
+            BinaryPacketCodec.BinaryFrame response = BinaryPacketCodec.readFrame(in);
+            if (response.type() == PacketType.ERROR) {
+                throw new NetworkNodeException("SYNC_COMMIT_FAILED", "Master từ chối lưu metadata đồng bộ.");
+            }
+            if (response.type() != PacketType.SYNC_COMMIT_RES) {
+                throw new NetworkNodeException("SYNC_COMMIT_FAILED", "Phản hồi hoàn tất đồng bộ không hợp lệ.");
+            }
+        } catch (IOException e) {
+            this.resolvedMaster = null;
+            throw new NetworkNodeException("NODE_OFFLINE", "Không thể lưu metadata trên Master: " + e.getMessage(), e);
         }
     }
 

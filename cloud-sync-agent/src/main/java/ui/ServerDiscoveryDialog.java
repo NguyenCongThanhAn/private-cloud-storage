@@ -110,7 +110,7 @@ public class ServerDiscoveryDialog extends JDialog {
 
         // Form nhập tay (Tự nạp từ agent.properties nếu đã có)
         String initialHost = "127.0.0.1";
-        String initialPort = String.valueOf(CloudConstants.LAN_DISCOVERY_PORT);
+        String initialPort = String.valueOf(CloudConstants.DEFAULT_TCP_PORT);
         String savedEndpoint = agentConfig.getMasterEndpoint();
         if (savedEndpoint != null && savedEndpoint.contains(":")) {
             String[] parts = savedEndpoint.split(":");
@@ -127,7 +127,7 @@ public class ServerDiscoveryDialog extends JDialog {
         hostField.setFont(new Font("Segoe UI", Font.PLAIN, 13));
         manualPanel.add(hostField);
 
-        manualPanel.add(new JLabel("Port:"));
+        manualPanel.add(new JLabel("TCP Port:"));
         portField = new JTextField(initialPort, 6);
         portField.setFont(new Font("Segoe UI", Font.PLAIN, 13));
         manualPanel.add(portField);

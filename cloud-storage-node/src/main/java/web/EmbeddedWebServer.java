@@ -169,7 +169,8 @@ public class EmbeddedWebServer implements AutoCloseable {
             ctx.status(404).json(ApiResponse.error(ErrorCode.FILE_NOT_FOUND));
             return;
         }
-        ctx.json(ApiResponse.ok(itemRepository.findItemsByOwner(user.userId(), parentId)));
+        boolean synced = "sync".equalsIgnoreCase(ctx.queryParam("source"));
+        ctx.json(ApiResponse.ok(itemRepository.findItemsByOwner(user.userId(), parentId, synced)));
     }
 
     private void handleCreateFolder(Context ctx) {

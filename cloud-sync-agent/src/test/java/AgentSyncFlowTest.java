@@ -8,6 +8,7 @@ import dto.handshake.HandshakeResponse;
 import dto.sync.ChunkAckPayload;
 import dto.sync.SyncCheckRequest;
 import dto.sync.SyncCheckResponse;
+import dto.sync.SyncCommitRequest;
 import model.AccountTier;
 import model.NodeInfo;
 import model.SyncAction;
@@ -133,7 +134,7 @@ class AgentSyncFlowTest {
 
             ByteArrayOutputStream uploadedFileBuffer = new ByteArrayOutputStream();
 
-            // Giả lập Master + Storage Node xử lý 2 kết nối TCP (1: SyncCheck, 2: ChunkUpload)
+            // Giả lập Master + Storage Node xử lý SyncCheck, ChunkUpload và metadata commit.
             CompletableFuture<Void> serverTask = CompletableFuture.runAsync(() -> {
                 try {
                     // --- Kết nối 1: Handshake + SYNC_CHECK_REQ ---
@@ -171,6 +172,17 @@ class AgentSyncFlowTest {
                         ChunkAckPayload ack = new ChunkAckPayload(chunkPayload.itemId(), chunkPayload.metadata().chunkIndex(), true, null);
                         PacketSender.sendChunkAck(out2, ack);
                     }
+
+                    try (Socket s3 = mockNode.accept(); InputStream in3 = s3.getInputStream(); OutputStream out3 = s3.getOutputStream()) {
+                        handleMockHandshake(in3, out3, "token-sync-ok");
+                        BinaryPacketCodec.BinaryFrame commitFrame = BinaryPacketCodec.readFrame(in3);
+                        assertEquals(PacketType.SYNC_COMMIT_REQ, commitFrame.type());
+                        SyncCommitRequest commit = BinarySerializer.decodeSyncCommitReq(commitFrame.payload());
+                        assertEquals("item-100", commit.itemId());
+                        assertEquals("/tai_lieu_test.txt", commit.fileMetadata().relativePath());
+                        BinaryPacketCodec.writeFrame(out3, PacketType.SYNC_COMMIT_RES,
+                                BinaryPacketCodec.FLAG_NONE, new byte[0]);
+                    }
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -182,6 +194,19 @@ class AgentSyncFlowTest {
 
             assertEquals(sampleContent, uploadedFileBuffer.toString(StandardCharsets.UTF_8));
         }
+    }
+
+    @Test
+    void testSyncSkipsDeletedOrMovedLocalFiles() {
+        Path appDir = tempRoot.resolve("agent-stale-event-test");
+        Path syncDir = tempRoot.resolve("SyncStaleEvents");
+        AgentConfig config = AgentConfig.loadOrCreate(appDir.toString());
+        config.saveSettings(syncDir, "127.0.0.1:1", "token-sync-ok");
+        AgentNetworkClient client = new AgentNetworkClient(config);
+        Path movedFile = syncDir.resolve("moved.txt");
+
+        assertDoesNotThrow(() -> client.syncFileToCloud(movedFile, SyncAction.DELETE));
+        assertDoesNotThrow(() -> client.syncFileToCloud(movedFile, SyncAction.CREATE));
     }
 
     @Test

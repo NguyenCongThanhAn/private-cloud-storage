@@ -8,6 +8,7 @@ import dto.auth.LoginRequest;
 import dto.sync.ChunkAckPayload;
 import dto.sync.SyncCheckRequest;
 import dto.sync.SyncCheckResponse;
+import dto.sync.SyncCommitRequest;
 import model.ChunkMetadata;
 import model.FileMetadata;
 import model.SyncAction;
@@ -20,6 +21,7 @@ import protocol.binary.BinarySerializer;
 import protocol.binary.PacketSender;
 import protocol.binary.PacketType;
 import repository.DatabaseManager;
+import repository.CloudItemRepository;
 import repository.NodeRepository;
 import repository.UserRepository;
 import service.ChunkStorageService;
@@ -42,6 +44,8 @@ class BinaryProtocolEndToEndTest {
 
     private BinarySocketServer tcpServer;
     private int testPort;
+    private DatabaseManager db;
+    private CloudItemRepository itemRepository;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -56,14 +60,16 @@ class BinaryProtocolEndToEndTest {
                 java.nio.file.Files.readString(config.getConfigFilePath()).replace("node.tcp.port=9000", "node.tcp.port=" + testPort));
         NodeConfig testConfig = NodeConfig.loadOrCreate(tempDir.toString());
 
-        DatabaseManager db = new DatabaseManager(tempDir.resolve("e2e.db"));
+        db = new DatabaseManager(tempDir.resolve("e2e.db"));
         NodeRepository nodeRepo = new NodeRepository(db);
         UserRepository userRepo = new UserRepository(db);
+        itemRepository = new CloudItemRepository(db);
         userRepo.createUser("e2e-admin", "e2e-admin@privatecloud.local", "e2e-test-password",
                 model.UserRole.ADMIN, model.AccountTier.FREE, model.AccountTier.FREE.getDefaultQuotaBytes());
         ChunkStorageService storageService = new ChunkStorageService(testConfig);
 
-        NodePacketDispatcher dispatcher = new NodePacketDispatcher(testConfig, storageService, nodeRepo, userRepo, null);
+        NodePacketDispatcher dispatcher = new NodePacketDispatcher(
+                testConfig, storageService, nodeRepo, userRepo, itemRepository, null);
         this.tcpServer = new BinarySocketServer(testConfig, dispatcher, ip -> true);
         this.tcpServer.start();
     }
@@ -72,6 +78,9 @@ class BinaryProtocolEndToEndTest {
     void tearDown() {
         if (tcpServer != null) {
             tcpServer.close();
+        }
+        if (db != null) {
+            db.close();
         }
     }
 
@@ -138,6 +147,19 @@ class BinaryProtocolEndToEndTest {
             ChunkAckPayload ack = BinarySerializer.decodeChunkAck(ackFrame.payload());
             assertTrue(ack.success());
             assertEquals(0, ack.chunkIndex());
+
+            FileMetadata committedMetadata = new FileMetadata(
+                    syncRes.itemId(), null, fileMeta.relativePath(), fileMeta.itemName(),
+                    fileMeta.mimeType(), false, syncRes.targetVersion(), fileMeta.fileSize(),
+                    fileMeta.fileHash(), fileMeta.lastModified(), false, fileMeta.chunks());
+            PacketSender.sendSyncCommitReq(out, new SyncCommitRequest(
+                    "dev-e2e-01", syncRes.itemId(), syncRes.targetVersion(),
+                    syncRes.targetNode().nodeId(), syncRes.uploadAuthorization(), committedMetadata));
+            BinaryPacketCodec.BinaryFrame commitFrame = BinaryPacketCodec.readFrame(in);
+            assertEquals(PacketType.SYNC_COMMIT_RES, commitFrame.type());
+            assertEquals("test.txt", itemRepository.findItemsByOwner(
+                    authRes.profile().userId(), null, true).get(0).itemName());
+            assertTrue(itemRepository.findFileLocation(syncRes.itemId()).isPresent());
         }
     }
 }
